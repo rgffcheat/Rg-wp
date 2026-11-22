@@ -842,7 +842,7 @@ if(!e||!i){m.textContent='Fill both: the emoji and its ID';return}
 var row=document.createElement('div');row.className='er';row.dataset.r=e;row.innerHTML='<span class=em></span><span class=lb>Added by you</span>&rarr;<img class=ep alt="" style="display:none"><input class=eid inputmode=numeric><button type=button class=sv>Save</button><button type=button class="sv rm r">Remove</button><span class=ms></span>';
 row.querySelector('.em').textContent=e;row.querySelector('.eid').value=i;
 save(row,i,function(){document.getElementById('eextra').prepend(row);wire(row);document.getElementById('enew').value='';document.getElementById('enewid').value='';m.textContent=''});})
-document.getElementById('ebulkb').addEventListener('click',function(){var m=document.getElementById('ebulkm');J('/admin/emoji/bulk',{text:document.getElementById('ebulk').value}).then(function(j){m.textContent=j.ok?(j.n+' saved - reloading...'):'No valid lines found';if(j.ok)setTimeout(function(){location.reload()},800)})});
+document.getElementById('ebulkb').addEventListener('click',function(){var m=document.getElementById('ebulkm');J('/admin/emoji/bulk',{text:document.getElementById('ebulk').value}).then(function(j){m.textContent=j.ok?(j.n+' saved - reloading...'):'No valid lines found';if(j.ok)setTimeout(function(){(window.rgReload?rgReload():location.reload())},800)})});
 document.querySelectorAll('.ecell').forEach(function(c){c.addEventListener('click',function(){if(!last){alert('First tap an ID box above, then tap the emoji.');return}last.value=c.dataset.c;last.focus()})})})();</script></div>
 <div class=card><h3>Test</h3>""", 1)
 

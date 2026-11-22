@@ -1,4 +1,4 @@
-import io, os, re, json, sqlite3, secrets, time, threading, base64, hmac, hashlib, zipfile, tempfile
+import math, io, os, re, json, sqlite3, secrets, time, threading, base64, hmac, hashlib, zipfile, tempfile
 import html as _html
 import requests
 from flask import (Flask, request, session, redirect, render_template, flash,
@@ -218,10 +218,44 @@ ADMIN_TTL = 8 * 3600     # an admin session ends after 8 hours -> new password +
 app.wsgi_app = ProxyFix(app.wsgi_app, x_for=1, x_proto=1, x_host=1)   # real client IP / https behind Render
 
 
+import gzip as _gzip
+
+
+@app.after_request
+def gzip_response(resp):
+    """v18: pages are sent compressed (a 100-product admin page shrinks from ~1.3 MB to ~60 KB)."""
+    try:
+        if (resp.status_code != 200 or resp.direct_passthrough or resp.headers.get("Content-Encoding")
+                or "gzip" not in request.headers.get("Accept-Encoding", "")
+                or resp.mimetype not in ("text/html", "application/javascript", "application/json", "text/css")):
+            return resp
+        data = resp.get_data()
+        if len(data) < 1024:
+            return resp
+        resp.set_data(_gzip.compress(data, 5))
+        resp.headers["Content-Encoding"] = "gzip"
+        resp.headers["Vary"] = "Accept-Encoding"
+        resp.headers["Content-Length"] = str(len(resp.get_data()))
+    except Exception as e:
+        print("[gzip] %s" % e)
+    return resp
+
+
+_WAL_SET = False
+
+
 def db():
+    global _WAL_SET
     c = sqlite3.connect(DB, timeout=20)
     c.row_factory = sqlite3.Row
-    c.execute("PRAGMA journal_mode=WAL")
+    if not _WAL_SET:                         # v18: WAL is stored in the file, set it only once
+        try:
+            c.execute("PRAGMA journal_mode=WAL")
+            _WAL_SET = True
+        except sqlite3.Error:
+            pass
+    c.execute("PRAGMA synchronous=NORMAL")   # v18: much faster saves, still safe with WAL
+    c.execute("PRAGMA busy_timeout=20000")
     c.execute("PRAGMA foreign_keys=ON")
     return c
 
@@ -301,11 +335,23 @@ def init_db():
             if col not in have:
                 c.execute("ALTER TABLE %s ADD COLUMN %s %s" % (tbl, col, ddl))
     c.execute("CREATE TABLE IF NOT EXISTS zy_events(id TEXT PRIMARY KEY, ts INTEGER NOT NULL)")
+    for _ix in ("CREATE INDEX IF NOT EXISTS ix_stock_plan ON stock(plan_id, used)",
+                "CREATE INDEX IF NOT EXISTS ix_plans_prod ON plans(product_id)",
+                "CREATE INDEX IF NOT EXISTS ix_plans_prov ON plans(prov_src, prov_pid)",
+                "CREATE INDEX IF NOT EXISTS ix_keys_res ON license_keys(reseller_id, id)",
+                "CREATE INDEX IF NOT EXISTS ix_topups_status ON topups(status)",
+                "CREATE INDEX IF NOT EXISTS ix_topups_res ON topups(reseller_id)",
+                "CREATE INDEX IF NOT EXISTS ix_devices_res ON devices(reseller_id, dev_id)",
+                "CREATE INDEX IF NOT EXISTS ix_custom_res ON custom_prices(reseller_id)"):
+        try:
+            c.execute(_ix)
+        except sqlite3.Error:
+            pass
     c.execute("UPDATE products SET src_name=name WHERE src_name='' OR src_name IS NULL")   # remembers the ORIGINAL (provider) name
     rcols = [r[1] for r in c.execute("PRAGMA table_info(resellers)")]
     for col, ddl in (("theme", "TEXT DEFAULT ''"), ("tg_chat", "TEXT DEFAULT ''"),
                      ("otp_on", "INTEGER NOT NULL DEFAULT 1"), ("notify", "INTEGER NOT NULL DEFAULT 1"),
-                     ("low_bal", "REAL NOT NULL DEFAULT 50"), ("role", "TEXT NOT NULL DEFAULT 'reseller'"),
+                     ("low_bal", "REAL NOT NULL DEFAULT 50"), ("tg_alert", "INTEGER NOT NULL DEFAULT 0"), ("role", "TEXT NOT NULL DEFAULT 'reseller'"),
                      ("deleted", "INTEGER NOT NULL DEFAULT 0"), ("deleted_at", "INTEGER NOT NULL DEFAULT 0")):
         if col not in rcols:
             c.execute("ALTER TABLE resellers ADD COLUMN %s %s" % (col, ddl))
@@ -400,13 +446,25 @@ def price_for(rid, plan):
     return (cp["price"], True) if cp else (plan["price"], False)
 
 
+_SET_CACHE = {}          # v18: settings are cached in memory (the big background picture was re-read from disk on EVERY page)
+_SET_TTL = 5.0
+
+
 def get_setting(k, default=""):
-    r = q("SELECT v FROM settings WHERE k=?", (k,), one=True)
-    return r["v"] if r and r["v"] is not None else default
+    hit = _SET_CACHE.get(k)
+    now = time.time()
+    if hit is not None and now - hit[1] < _SET_TTL:
+        v = hit[0]
+    else:
+        r = q("SELECT v FROM settings WHERE k=?", (k,), one=True)
+        v = r["v"] if r else None
+        _SET_CACHE[k] = (v, now)
+    return v if v is not None else default
 
 
 def set_setting(k, v):
     q("INSERT OR REPLACE INTO settings(k,v) VALUES(?,?)", (k, v), commit=True)
+    _SET_CACHE[k] = (v, time.time())
 
 
 def clean_site_name(v):
@@ -851,23 +909,38 @@ def next_prod_pos():
 
 
 def renumber_products(ids):
-    for n, pid in enumerate(ids, 1):
-        q("UPDATE products SET pos=? WHERE id=?", (n, pid), commit=True)
+    c = db()
+    try:
+        c.executemany("UPDATE products SET pos=? WHERE id=?", [(n, pid) for n, pid in enumerate(ids, 1)])
+        c.commit()
+    finally:
+        c.close()
 
 
 def catalog(rid):
+    """v18: built with 4 queries in total (was 2-3 queries PER PLAN -> very slow with 100 products)."""
     out = []
     user = role_of(rid) == "user"
+    en = {"tahir": api_enabled("tahir"), "vsh": api_enabled("vsh")}
+    stock = {r[0]: r[1] for r in q("SELECT plan_id, COUNT(*) FROM stock WHERE used=0 GROUP BY plan_id")}
+    custom = {} if user else {r[0]: r[1] for r in q("SELECT plan_id, price FROM custom_prices WHERE reseller_id=?", (rid,))}
+    by_prod = {}
+    for pl in q("SELECT * FROM plans ORDER BY (CASE WHEN hours>0 THEN hours*3600 ELSE days*86400 END), id"):
+        by_prod.setdefault(pl["product_id"], []).append(pl)
     for p in q("SELECT * FROM products WHERE COALESCE(hidden,0)=0 ORDER BY (CASE WHEN pos>0 THEN pos ELSE id END), id"):
         plans = []
-        for pl in q("SELECT * FROM plans WHERE product_id=? ORDER BY (CASE WHEN hours>0 THEN hours*3600 ELSE days*86400 END), id", (p["id"],)):
+        for pl in by_prod.get(p["id"], []):
             src = (pl["prov_src"] or "").lower()
-            if pl["mode"] == "provider" and (src not in ("tahir", "vsh") or not api_enabled(src)):
+            if pl["mode"] == "provider" and (src not in ("tahir", "vsh") or not en.get(src, True)):
                 continue
-            price, custom = (user_price_of(pl), False) if user else price_for(rid, pl)
-            sc = q("SELECT COUNT(*) FROM stock WHERE plan_id=? AND used=0", (pl["id"],), one=True)[0]
-            plans.append(dict(id=pl["id"], name=pl["name"], days=pl["days"], hours=pl["hours"] or 0, price=price, custom=custom,
-                              mode=pl["mode"] or "random", stock=sc,
+            if user:
+                price, cst = user_price_of(pl), False
+            elif pl["id"] in custom:
+                price, cst = custom[pl["id"]], True
+            else:
+                price, cst = pl["price"], False
+            plans.append(dict(id=pl["id"], name=pl["name"], days=pl["days"], hours=pl["hours"] or 0, price=price, custom=cst,
+                              mode=pl["mode"] or "random", stock=stock.get(pl["id"], 0),
                               provider=""))  # provider name is hidden from customers
         icon = ("/picon/%d?v=%d" % (p["id"], p["icon_ver"] or 0)) if p["icon"] else ("/emoji/" + p["emoji_id"] if p["emoji_id"] else "")
         out.append(dict(id=p["id"], name=p["name"], plans=plans, icon=icon))
@@ -1366,6 +1439,7 @@ def credit_topup(tid, d):
         if upgrade:                                         # paid "Full Reseller Upgrade": the account becomes a reseller, no balance is added
             c.execute("UPDATE resellers SET role='reseller', otp_on=1 WHERE id=? AND role='user'", (t["reseller_id"],))
             c.execute("INSERT OR REPLACE INTO settings(k,v) VALUES(?,?)", ("upg_%d" % t["reseller_id"], "1"))
+            _SET_CACHE.clear()
         else:
             c.execute("UPDATE resellers SET balance=balance+? WHERE id=?", (t["amount"], t["reseller_id"]))
         c.execute("COMMIT")
@@ -1388,6 +1462,110 @@ def credit_topup(tid, d):
         c.close()
 
 
+# ---- v17.10: BINANCE PAY (USDT) - automatic 24/7 verification. Money is credited ONLY after a signed "Query Order" says PAID.
+BN_BASE = "https://bpay.binanceapi.com"
+
+
+def bn_conf():
+    key = (get_setting("bn_key") or os.environ.get("BINANCE_PAY_KEY") or "").strip()
+    sec = (get_setting("bn_secret") or os.environ.get("BINANCE_PAY_SECRET") or "").strip()
+    try:
+        rate = float(get_setting("bn_rate", "0") or 0)
+    except ValueError:
+        rate = 0.0
+    return key, sec, rate
+
+
+def bn_ready():
+    key, sec, rate = bn_conf()
+    return get_setting("bn_on", "0") == "1" and bool(key and sec) and rate > 0
+
+
+class BnError(Exception):
+    pass
+
+
+def bn_call(path, body):
+    key, sec, _ = bn_conf()
+    if not key or not sec:
+        raise BnError("Binance Pay is not set up (Admin > Gateway)")
+    ts = str(int(time.time() * 1000))
+    nonce = "".join(secrets.choice("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789") for _ in range(32))
+    raw = json.dumps(body, separators=(",", ":"))
+    sig = hmac.new(sec.encode(), (ts + "\n" + nonce + "\n" + raw + "\n").encode(), hashlib.sha512).hexdigest().upper()
+    try:
+        r = _HTTP.post(BN_BASE + path, data=raw.encode(), timeout=20, headers={
+            "Content-Type": "application/json", "BinancePay-Timestamp": ts, "BinancePay-Nonce": nonce,
+            "BinancePay-Certificate-SN": key, "BinancePay-Signature": sig})
+        j = r.json()
+    except ValueError:
+        raise BnError("Binance HTTP %s (not JSON)" % r.status_code)
+    except requests.RequestException as e:
+        raise BnError("Could not reach Binance: %s" % str(e)[:80])
+    if not isinstance(j, dict) or j.get("status") != "SUCCESS":
+        msg = (j.get("errorMessage") or j.get("code") or "error") if isinstance(j, dict) else "error"
+        raise BnError("Binance: %s (code %s)" % (str(msg)[:100], j.get("code") if isinstance(j, dict) else "?"))
+    return j.get("data") or {}
+
+
+def bn_usdt(inr):
+    """Rupee amount -> USDT to pay (rounded UP to cents). Rate = Rs per 1 USDT, set by the admin."""
+    rate = bn_conf()[2]
+    return max(math.ceil(float(inr) / rate * 100 - 1e-9) / 100.0, 0.01)
+
+
+def bn_create(order_id, usdt):
+    body = {"env": {"terminalType": "WEB"}, "merchantTradeNo": order_id, "orderAmount": round(float(usdt), 2), "currency": "USDT",
+            "goods": {"goodsType": "02", "goodsCategory": "6000", "referenceGoodsId": "wallet", "goodsName": "Wallet balance"},
+            "webhookUrl": request.host_url.rstrip("/").replace("http://", "https://", 1) + "/bnpay/webhook"}
+    d = bn_call("/binancepay/openapi/v2/order", body)
+    if not d.get("prepayId"):
+        raise BnError("Binance did not return an order id")
+    return dict(ref=str(d["prepayId"]), pay_uri=str(d.get("qrContent") or ""), qr_url=str(d.get("qrcodeLink") or ""),
+                checkout=str(d.get("checkoutUrl") or d.get("universalUrl") or ""), pay_amount=float(usdt))
+
+
+def bn_check(t):
+    """{'utr','amount'} ONLY when Binance says PAID, currency is USDT and the paid amount covers the order."""
+    try:
+        d = bn_call("/binancepay/openapi/v2/order/query", {"merchantTradeNo": t["order_id"]})
+    except BnError:
+        return None
+    st = str(d.get("status") or "").upper()
+    if st in ("EXPIRED", "CANCELED", "ERROR") and t["status"] == "pending":
+        q("UPDATE topups SET status='expired' WHERE id=? AND status='pending'", (t["id"],), commit=True)
+    if st != "PAID" or str(d.get("merchantTradeNo") or t["order_id"]) != t["order_id"]:
+        return None
+    try:
+        if str(d.get("currency") or "USDT").upper() != "USDT" or float(d.get("orderAmount")) + 0.0001 < float(t["pay_amount"]):
+            return None
+    except (TypeError, ValueError):
+        return None
+    tx = str(d.get("transactionId") or d.get("prepayId") or t["ref"]).strip()
+    return {"utr": "BN:" + tx, "amount": t["amount"]}
+
+
+@app.route("/bnpay/webhook", methods=["POST"])
+def bn_webhook():
+    """Binance calls this the moment a customer pays. Nothing in the body is trusted: the order is re-checked with a SIGNED query."""
+    ip = request.remote_addr or "?"
+    if rl_blocked("bnwh:" + ip, 120, 600):
+        return jsonify(returnCode="FAIL", returnMessage="rate limit"), 429
+    rl_hit("bnwh:" + ip)
+    try:
+        j = json.loads(request.get_data().decode("utf-8"))
+        data = j.get("data")
+        data = json.loads(data) if isinstance(data, str) else (data or {})
+        oid = re.sub(r"[^A-Za-z0-9]", "", str(data.get("merchantTradeNo") or ""))[:40]
+    except Exception:
+        return jsonify(returnCode="SUCCESS", returnMessage=None)
+    if oid:
+        t = q("SELECT * FROM topups WHERE provider='binance' AND order_id=?", (oid,), one=True)
+        if t:
+            threading.Thread(target=check_topup, args=(t,), daemon=True, name="bn-webhook").start()
+    return jsonify(returnCode="SUCCESS", returnMessage=None)
+
+
 def check_topup(t):
     """Verify one top-up with the gateway; returns its status (pending / paid / expired)."""
     if t["status"] == "paid":
@@ -1397,10 +1575,10 @@ def check_topup(t):
         q("UPDATE topups SET status='expired' WHERE id=? AND status='pending'", (t["id"],), commit=True)
     elif t["status"] == "expired" and now - t["created"] > 3600:
         return "expired"
-    if t["provider"] in ("zyvo", "pgw") and not t["ref"]:
+    if t["provider"] in ("zyvo", "pgw", "binance") and not t["ref"]:
         return t["status"]
     q("UPDATE topups SET last_check=? WHERE id=?", (now, t["id"]), commit=True)
-    d = pg_check(t) if t["provider"] == "pgw" else (zy_check(t) if t["provider"] == "zyvo" else gw_verify(t["order_id"]))
+    d = bn_check(t) if t["provider"] == "binance" else pg_check(t) if t["provider"] == "pgw" else (zy_check(t) if t["provider"] == "zyvo" else gw_verify(t["order_id"]))
     if d and credit_topup(t["id"], d):
         return "paid"
     return q("SELECT status FROM topups WHERE id=?", (t["id"],), one=True)["status"]
@@ -1630,6 +1808,21 @@ def low_text(bal, lim):
             % (line, inr(bal), inr(lim), line))
 
 
+def alerts_on(r):
+    """True only when the admin turned alerts ON for this account AND a Telegram Chat ID is saved."""
+    try:
+        return bool(r["tg_alert"]) and bool((r["tg_chat"] or "").strip()) and r["notify"] != 0
+    except (KeyError, IndexError, TypeError):
+        return False
+
+
+def low_limit(r):
+    try:
+        return 50 if r["low_bal"] is None else float(r["low_bal"])
+    except (KeyError, IndexError, TypeError, ValueError):
+        return 50
+
+
 def notify_purchase(r, pl, price, bal, key, via):
     """Telegram 'NEW PURCHASE ALERT' (+ low balance alert) to the reseller. Never raises, never blocks.
     Every outcome (sent / skipped / error) is written to the delivery log (Admin > Telegram)."""
@@ -1641,15 +1834,12 @@ def notify_purchase(r, pl, price, bal, key, via):
                      what="admin purchase alert (%s)" % who)
     except Exception as e:
         bot._note(False, "-", "admin purchase alert (%s)" % who, "error: %s" % str(e)[:150])
+    # v18: the reseller gets his own alert ONLY if the admin switched "Telegram alerts" ON for him (Admin > Resellers > Manage)
     try:
-        if not r["tg_chat"]:
-            bot._note(False, "-", "purchase alert (%s)" % who, "skipped: no Telegram Chat ID linked to this reseller")
+        if not alerts_on(r):
             return
-        if not r["notify"]:
-            bot._note(False, r["tg_chat"], "purchase alert (%s)" % who, "skipped: reseller turned alerts OFF (Security page)")
-            return
-        items = [(purchase_text(pl["pname"], validity_text(pl), price, bal, key, via), None)]
-        lim = r["low_bal"] or 0
+        items = [(purchase_text(pl["pname"], validity_text(pl), price, bal, key, via, buyer=who), None)]
+        lim = low_limit(r)
         if lim > 0 and bal < lim:                       # wallet is under the limit -> warn after every purchase
             items.append((low_text(bal, lim), None))
         bot.send_many(r["tg_chat"], items, what="purchase alert (%s)" % who)
@@ -1687,11 +1877,16 @@ def notify_topup(r, amount, how="UPI (auto)"):
                      what="admin balance alert (%s)" % who)
     except Exception as e:
         bot._note(False, "-", "admin balance alert (%s)" % who, "error: %s" % str(e)[:150])
-    if not r["tg_chat"] or not r["notify"] or str(r["tg_chat"]) == str(adm):
-        return
-    bot.send(r["tg_chat"], "<blockquote>\U0001F4B0 <b>BALANCE ADDED</b></blockquote>\n"
-                           "\u2705 Added: <b>%s</b>\n\U0001F4B0 Wallet Balance: <b>%s</b>"
-             % (inr(amount), inr(r["balance"])), what="balance added (%s)" % who)
+    try:
+        if not alerts_on(r):                     # v18: only for accounts the admin switched ON
+            return
+        bot.send(r["tg_chat"], "<blockquote>\U0001F4B0 <b>BALANCE ADDED</b></blockquote>\n%s\n"
+                               "\U0001F464 User: <b>%s</b>\n\u2705 Added: <b>%s</b>\n\U0001F4B0 Current Balance: <b>%s</b>\n"
+                               "\U0001F4B3 Method: %s\n\U0001F552 Time: %s\n%s"
+                 % (line, esc(who), inr(amount), inr(r["balance"]), esc(how), fmt(time.time()), line),
+                 what="balance added (%s)" % who)
+    except Exception as e:
+        bot._note(False, "-", "balance alert (%s)" % who, "error: %s" % str(e)[:150])
 
 
 # ---- login protection
@@ -2407,18 +2602,33 @@ def my_topup(tid):
 def wallet():
     tops = q("SELECT * FROM topups WHERE reseller_id=? AND purpose='wallet' ORDER BY id DESC LIMIT 8", (request.r["id"],))
     return render_template("wallet.html", r=request.r, amts=wallet_amounts(), tops=tops,
-                           ready=gw_is_ready(), page="wallet")
+                           ready=gw_is_ready(), bn_ok=bn_ready(), bn_rate=bn_conf()[2], page="wallet")
 
 
-def start_payment(rid, amt, purpose):
+def start_payment(rid, amt, purpose, method=""):
     """Create a payment on the ACTIVE gateway (Fampay or Paytm) and save it. Returns topup id. Raises on error."""
-    now, prov = int(time.time()), gw_active()
+    now, prov = int(time.time()), ("binance" if method == "binance" else gw_active())
     ex = q("SELECT id FROM topups WHERE reseller_id=? AND amount=? AND purpose=? AND provider=? AND status='pending' AND deadline>? "
            "ORDER BY id DESC", (rid, amt, purpose, prov, now), one=True)
     if ex:
         return ex["id"]
     if q("SELECT COUNT(*) FROM topups WHERE reseller_id=? AND status='pending' AND deadline>?", (rid, now), one=True)[0] >= 5:
         raise ValueError("Too many pending payments. Please wait a few minutes.")
+    if prov == "binance":
+        if not bn_ready():
+            raise ValueError("Binance payment is not available right now")
+        usdt = bn_usdt(amt)
+        oid = "NP%d%s" % (rid, secrets.token_hex(6))
+        tid = q("INSERT INTO topups(reseller_id,amount,order_id,qr_url,upi_id,status,created,expires,deadline,provider,purpose,pay_amount) "
+                "VALUES(?,?,?,?,?,?,?,?,?,?,?,?)", (rid, amt, oid, "", "", "pending", now, now + 3600, now + 3600, "binance", purpose, usdt), commit=True)
+        try:
+            d = bn_create(oid, usdt)
+        except Exception:
+            q("DELETE FROM topups WHERE id=?", (tid,), commit=True)
+            raise
+        q("UPDATE topups SET ref=?, pay_uri=?, qr_url=?, checkout_url=?, pay_amount=? WHERE id=?",
+          (d["ref"], d["pay_uri"], d["qr_url"], d["checkout"], d["pay_amount"], tid), commit=True)
+        return tid
     if prov == "pgw":
         oid = "NP%d%s" % (rid, secrets.token_hex(6))          # unique order id (saved BEFORE the gateway is called)
         tid = q("INSERT INTO topups(reseller_id,amount,order_id,qr_url,upi_id,status,created,expires,deadline,provider,purpose) "
@@ -2461,7 +2671,7 @@ def wallet_create():
         flash("Please choose one of the listed amounts", "err")
         return redirect("/wallet")
     try:
-        tid = start_payment(request.r["id"], amt, "wallet")
+        tid = start_payment(request.r["id"], amt, "wallet", "binance" if request.form.get("method") == "binance" else "")
     except Exception as e:
         flash("Could not create the QR: %s" % e, "err")
         return redirect("/wallet")
@@ -2498,7 +2708,7 @@ def wallet_pay(tid):
     t = my_topup(tid)                                   # no gateway call here: the page opens instantly, polling does the checking
     r = q("SELECT * FROM resellers WHERE id=?", (request.r["id"],), one=True)
     svg = None
-    if t["provider"] in ("zyvo", "pgw") and (t["pay_uri"] or "").strip():
+    if t["provider"] in ("zyvo", "pgw", "binance") and (t["pay_uri"] or "").strip():
         try:
             svg = qr_svg(t["pay_uri"])
         except Exception as e:
@@ -2522,7 +2732,7 @@ def wallet_status(tid):
 def wallet_qr(tid):
     t = my_topup(tid)
     name = re.sub(r"\W", "", t["order_id"] or "qr")
-    if t["provider"] in ("zyvo", "pgw") and (t["pay_uri"] or "").strip():
+    if t["provider"] in ("zyvo", "pgw", "binance") and (t["pay_uri"] or "").strip():
         try:
             return Response(qr_png(t["pay_uri"]), mimetype="image/png",
                             headers={"Content-Disposition": 'attachment; filename="%s.png"' % name})
@@ -2911,8 +3121,11 @@ def admin_products():
         elif a == "del_product":
             q("DELETE FROM products WHERE id=?", (int(request.form["product_id"]),), commit=True)
         return redirect("/admin/products")
-    prods = [dict(p=p, plans=[dict(pl=pl, stock=q("SELECT COUNT(*) FROM stock WHERE plan_id=? AND used=0", (pl["id"],), one=True)[0])
-                              for pl in q("SELECT * FROM plans WHERE product_id=? ORDER BY (CASE WHEN hours>0 THEN hours*3600 ELSE days*86400 END), id", (p["id"],))])
+    stock_n = {r[0]: r[1] for r in q("SELECT plan_id, COUNT(*) FROM stock WHERE used=0 GROUP BY plan_id")}
+    by_prod = {}
+    for pl in q("SELECT * FROM plans ORDER BY (CASE WHEN hours>0 THEN hours*3600 ELSE days*86400 END), id"):
+        by_prod.setdefault(pl["product_id"], []).append(dict(pl=pl, stock=stock_n.get(pl["id"], 0)))
+    prods = [dict(p=p, plans=by_prod.get(p["id"], []))
              for p in q("SELECT * FROM products ORDER BY (CASE WHEN pos>0 THEN pos ELSE id END), id")]
     return render_template("admin_products.html", prods=prods, page="products")
 
@@ -2928,8 +3141,12 @@ def admin_stock(pid):
         if a == "add":
             keys = [k.strip() for k in request.form.get("keys", "").splitlines() if k.strip()]
             now = int(time.time())
-            for k in keys:
-                q("INSERT INTO stock(plan_id,key,created) VALUES(?,?,?)", (pid, k, now), commit=True)
+            c_ = db()
+            try:
+                c_.executemany("INSERT INTO stock(plan_id,key,created) VALUES(?,?,?)", [(pid, k, now) for k in keys])
+                c_.commit()
+            finally:
+                c_.close()
             flash("%d key(s) added" % len(keys), "ok")
         elif a == "edit":
             q("UPDATE stock SET key=? WHERE id=? AND plan_id=? AND used=0",
@@ -3014,7 +3231,7 @@ def admin_resellers():
         elif q("SELECT 1 FROM resellers WHERE lower(username)=lower(?)", (u,), one=True):
             flash("Username already exists", "err")
         else:
-            tg = request.form.get("tg_chat", "").strip()
+            tg = ""                                     # v17.10: resellers are never linked to the bot
             role = "user" if request.form.get("role") == "user" else "reseller"
             if tg and not re.fullmatch(r"-?\d{5,15}", tg):
                 flash("Telegram Chat ID must be numbers only", "err")
@@ -3144,7 +3361,9 @@ def admin_reseller(rid):
             q("UPDATE resellers SET role='reseller', otp_on=1 WHERE id=?", (rid,), commit=True)
             set_setting("upg_%d" % rid, "1")
             flash("%s is a RESELLER now" % r["username"], "ok")
-        elif a == "tg":
+        elif a in ("tg", "tg_test"):
+            flash("Telegram linking of resellers / users is removed. Only the admin is linked to the bot.", "err")
+        elif a == "tg_old":
             tg = request.form.get("tg_chat", "").strip()
             if tg and not re.fullmatch(r"-?\d{5,15}", tg):
                 flash("Telegram Chat ID must be numbers only", "err")
@@ -3156,7 +3375,16 @@ def admin_reseller(rid):
                           "Chat ID saved BUT the test message failed: %s" % err, "ok" if ok else "err")
                 else:
                     flash("Telegram unlinked", "ok")
-        elif a == "tg_test":
+        elif a == "tg_alert_toggle":
+            if not (r["tg_chat"] or "").strip() and not r["tg_alert"]:
+                flash("Save the Telegram Chat ID first, then switch alerts ON", "err")
+            else:
+                q("UPDATE resellers SET tg_alert=1-COALESCE(tg_alert,0) WHERE id=?", (rid,), commit=True)
+                flash("Telegram alerts are now %s for %s" % ("OFF" if r["tg_alert"] else "ON", r["username"]), "ok")
+        elif a == "tg_low":
+            q("UPDATE resellers SET low_bal=? WHERE id=?", (max(num(request.form.get("low_bal"), 50), 0), rid), commit=True)
+            flash("Low balance limit saved", "ok")
+        elif a == "tg_test_old":
             if not r["tg_chat"]:
                 flash("No Chat ID saved for this reseller yet", "err")
             else:
@@ -3194,6 +3422,29 @@ def admin_gateway():
             set_setting("pg_gw", want)
             flash("%s is ON" % ("FamPay" if want == "fampay" else "Paytm"), "ok")
             return redirect("/admin/gateway")
+        if a == "save_bn":
+            if f.get("bn_key", "").strip():
+                set_setting("bn_key", f["bn_key"].strip())
+            if f.get("bn_secret", "").strip():
+                set_setting("bn_secret", f["bn_secret"].strip())
+            try:
+                rate = float(f.get("bn_rate", "0") or 0)
+            except ValueError:
+                rate = 0
+            if rate <= 0:
+                flash("Enter the rate: how many Rs = 1 USDT (for example 92)", "err")
+            else:
+                set_setting("bn_rate", str(rate))
+                set_setting("bn_on", "1" if f.get("bn_on") else "0")
+                flash("Binance settings saved", "ok")
+            return redirect("/admin/gateway")
+        if a == "test_bn":
+            try:
+                d = bn_create("TEST%s" % secrets.token_hex(6), 1)
+                test = dict(ok=True, svg=safe_svg(d["pay_uri"]) if d["pay_uri"] else "", img=d["qr_url"], order="Binance test (1 USDT, never credited)",
+                            who="Binance", note="Connected successfully. Binance Pay API accepted the signed request.")
+            except Exception as e:
+                test = dict(ok=False, msg=str(e), who="Binance")
         if a == "save_common":
             amts = sorted({int(x) for x in re.split(r"[,\s]+", f.get("amounts", "")) if x.isdigit() and 1 <= int(x) <= 100000})
             if amts:
@@ -3239,7 +3490,9 @@ def admin_gateway():
     tops = q("SELECT t.*, r.username FROM topups t JOIN resellers r ON r.id=t.reseller_id ORDER BY t.id DESC LIMIT 20")
     return render_template("admin_gateway.html", base=base, pg_gw=gw, pg_tail=key[-4:] if key else "", pg_sec=bool(sec), pg_ok=pg_ready(),
                            test=test, tops=tops, amounts=", ".join(str(x) for x in wallet_amounts()), active=gw_active(),
-                           upgrade_price=upgrade_price(), hook=request.host_url.rstrip("/") + "/pgw/webhook", page="gateway")
+                           upgrade_price=upgrade_price(), hook=request.host_url.rstrip("/") + "/pgw/webhook",
+                           bn_hook=request.host_url.rstrip("/").replace("http://", "https://", 1) + "/bnpay/webhook",
+                           bn_tail=bn_conf()[0][-4:], bn_sec=bool(bn_conf()[1]), bn_rate=bn_conf()[2], bn_on=get_setting("bn_on", "0") == "1", page="gateway")
 
 
 @app.route("/admin/telegram", methods=["GET", "POST"])
@@ -3323,7 +3576,7 @@ def admin_telegram():
             ok, err = send_bounded(tg_admin(), "\u2705 <b>%s</b>\nTest message - the bot is connected." % esc(brand_name()),
                                    what="admin test")
             flash("Test message sent to your Telegram" if ok else "Could not send: %s" % err, "ok" if ok else "err")
-        elif a == "test_reseller":
+        elif a == "test_reseller" and False:
             r = q("SELECT * FROM resellers WHERE id=?", (int(num(f.get("id"))),), one=True)
             if r and r["tg_chat"]:
                 ok, err = link_notice(r["tg_chat"], r["username"])
@@ -3880,6 +4133,34 @@ def inject_background(resp):
     return resp
 
 
+# ---- v18: forms are sent in the background (no full page refresh) -> nav.js
+try:
+    with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "nav.js"), encoding="utf-8") as _fh:
+        NAV_JS = _fh.read()
+except OSError:
+    NAV_JS = ""
+NAV_VER = str(len(NAV_JS))
+
+
+@app.route("/_nav.js")
+def nav_js():
+    resp = Response(NAV_JS, mimetype="application/javascript")
+    resp.headers["Cache-Control"] = "public, max-age=86400"
+    return resp
+
+
+@app.after_request
+def inject_nav(resp):
+    try:
+        if (NAV_JS and resp.status_code == 200 and resp.mimetype == "text/html" and not resp.direct_passthrough):
+            html = resp.get_data(as_text=True)
+            if "</body>" in html and "/_nav.js" not in html and 'class="wrap"' in html.replace("class=wrap", 'class="wrap"'):
+                resp.set_data(html.replace("</body>", '<script src="/_nav.js?v=%s" defer></script></body>' % NAV_VER, 1))
+    except Exception as e:
+        print("[nav] %s" % e)
+    return resp
+
+
 @app.route("/admin/branding", methods=["GET", "POST"])
 @admin_required
 def admin_branding():
@@ -3960,6 +4241,7 @@ def admin_branding():
 
 
 # ---------------------------------------------------------------- admin: backup / restore
+RESTORE_KEEP = ("tg_token", "tg_admin", "adm_linked", "tg_link_required")
 BACKUP_TABLES = ["products", "plans", "resellers", "custom_prices", "license_keys", "stock", "settings",
                  "topups", "broadcasts", "broadcast_reads", "devices"]      # music has its OWN backup (below)
 
@@ -4118,6 +4400,7 @@ def admin_backup_restore():
     c.execute("PRAGMA foreign_keys=OFF")
     try:
         c.execute("BEGIN IMMEDIATE")
+        keep = {r_["k"]: r_["v"] for r_ in c.execute("SELECT k,v FROM settings WHERE k IN (%s)" % ",".join("?" * len(RESTORE_KEEP)), RESTORE_KEEP)}
         for t in reversed(BACKUP_TABLES):
             c.execute("DELETE FROM %s" % t)
         total = 0
@@ -4132,7 +4415,13 @@ def admin_backup_restore():
                     raise ValueError("bad value in table %s" % t)
                 c.execute("INSERT INTO %s(%s) VALUES(%s)" % (t, ",".join(keys), ",".join("?" * len(keys))), vals)
                 total += 1
+        for k_, v_ in keep.items():                  # this server's bot token / admin chat stay as they are
+            if v_:
+                c.execute("INSERT OR REPLACE INTO settings(k,v) VALUES(?,?)", (k_, v_))
+        c.execute("UPDATE resellers SET tg_chat=''")  # a backup never brings reseller / user Telegram links back
+        c.execute("DELETE FROM tg_link")
         c.execute("COMMIT")
+        _SET_CACHE.clear()
         try:
             bot.refresh_map()                                   # premium emoji choices come back to life at once
         except Exception:
@@ -4230,6 +4519,8 @@ def _v17_schema():
             for n_, r_ in enumerate(c.execute("SELECT id FROM music ORDER BY id").fetchall(), 1):
                 c.execute("UPDATE music SET pos=? WHERE id=?", (n_, r_[0]))
         c.execute("CREATE TABLE IF NOT EXISTS tg_link(token TEXT PRIMARY KEY, rid INTEGER NOT NULL, ts INTEGER NOT NULL)")
+        c.execute("UPDATE resellers SET tg_chat='' WHERE tg_chat IS NOT NULL AND tg_chat<>''")     # v17.10: no reseller/user Telegram links
+        c.execute("DELETE FROM tg_link")
         c.execute("CREATE TABLE IF NOT EXISTS adm_devices(id INTEGER PRIMARY KEY, dev_id TEXT NOT NULL, label TEXT, ip TEXT, "
                   "status TEXT NOT NULL DEFAULT 'pending', created INTEGER NOT NULL, decided INTEGER, last_seen INTEGER)")
         c.commit()
@@ -4704,10 +4995,10 @@ def keep_alive():
     time.sleep(60)
     while True:
         try:
-            requests.get(url + "/health", timeout=20)
+            requests.get(url + "/health", timeout=20, headers={"User-Agent": "keep-alive"})
         except Exception:
             pass
-        time.sleep(int(os.environ.get("KEEP_ALIVE_INTERVAL", "600")))
+        time.sleep(max(60, int(os.environ.get("KEEP_ALIVE_INTERVAL", "240"))))     # v18: every 4 minutes
 
 
 threading.Thread(target=keep_alive, daemon=True, name="keep-alive").start()

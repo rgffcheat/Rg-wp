@@ -19,7 +19,7 @@ RESELLER_PAGE = r"""{% extends 'rbase.html' %}{% block c %}
 <tr><td class=mu>Created</td><td>{{mine.created|dt}}</td></tr>
 </table>
 <div class=mu style="margin-top:12px">Open your bot in Telegram and send <b>/admin</b> from the admin account to manage it. To stop, restart or delete your bot, contact the admin.</div>
-{% if state in ('starting','down','gaveup') %}<script>setTimeout(function(){location.reload()},6000)</script>{% endif %}
+{% if state in ('starting','down','gaveup') %}<script>setTimeout(function(){(window.rgReload?rgReload():location.reload())},6000)</script>{% endif %}
 </div>
 {% elif full %}
 <div class=card><div class=hint>Bot creation is full right now. Please contact the admin.</div></div>

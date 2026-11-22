@@ -238,4 +238,80 @@ T["admin_branding.html"] = _a.replace(_m, _m + """<div class=card><h3>{{ic('crow
 """, 1)
 
 
+# ---- v17.10: resellers / users are NOT linked to Telegram any more (only the admin)
+import re as _re
+
+
+def _cut(name, start, end, new=""):
+    a = T[name]
+    i = a.index(start)
+    j = a.index(end, i)
+    T[name] = a[:i] + new + a[j:]
+
+
+def _del(name, text, new=""):
+    assert text in T[name], (name, text[:60])
+    T[name] = T[name].replace(text, new, 1)
+
+
+_del("admin_accounts.html", '<input name=tg_chat placeholder="Telegram Chat ID (optional)" inputmode=numeric style="width:230px">')
+_del("admin_accounts.html", "{% if kind!='user' %}<th>Telegram</th>{% endif %}")
+_cut("admin_accounts.html", "{% if kind!='user' %}<td>{% if x.tg_chat %}", "<td>{% if x.deleted %}<span")
+_cut("admin_accounts.html", "{% if kind!='user' %}<datalist id=seenids>", "{% endblock %}")
+_a = T["admin_resellers.html"]
+_a = _re.sub(r'<input name=tg_chat[^>]*>', '', _a)
+_a = _a.replace("{% if show!='user' %}<th>Telegram</th>{% endif %}", "")
+_i = _a.find("{% if show!='user' %}<td>{% if x.tg_chat %}")
+if _i >= 0:
+    _k = _a.index("{% endif %}</td>{% endif %}", _i) + len("{% endif %}</td>{% endif %}")
+    _a = _a[:_i] + _a[_k:]
+_i = _a.find("{% if show!='user' %}<datalist id=seenids>")
+if _i >= 0:
+    _a = _a[:_i] + "{% endblock %}"
+T["admin_resellers.html"] = _a
+_cut("admin_reseller.html", "{% if r.role!='user' %}<div class=card><h3>{{ic('send',20)}} Telegram &amp; Security</h3>", "{% if devs %}",
+     "{% if r.role!='user' %}<div class=card><h3>{{ic('shield2',20)}} Devices</h3>\n")
+_cut("security.html", "<div class=card><h3>{{ic('send',20)}} Telegram</h3>", "<div class=card><h3>{{ic('phone',20)}} My devices</h3>")
+_cut("admin_telegram.html", "<div class=card><h3>Resellers &amp; Telegram</h3>", "<div class=card><h3>Delivery log</h3>")
+_cut("admin_telegram.html", '<label class=mu style="display:flex;gap:8px;align-items:center;margin-top:12px"><input type=checkbox name=otp_global', '<label class=mu style="display:flex;gap:8px;align-items:center;margin-top:12px"><input type=checkbox name=prem_on')
+_del("admin_telegram.html", "Every admin login sends a 6-digit code to this chat (cannot be switched off).", "Only the admin is linked to the bot: new-device login approvals, alerts and database backups come to this chat.")
+
+# ---- v17.10: Binance (USDT) in wallet + admin gateway
+_del("wallet.html", "{{ic('qr',20)}} Continue with UPI</button></form>",
+     "{{ic('qr',20)}} Continue with UPI</button>"
+     "{% if bn_ok %}<button class=genb name=method value=binance style=\"font-size:16px;letter-spacing:.06em;margin-top:10px;background:linear-gradient(135deg,#f0b90b,#c99700);color:#1a1300\">Pay with Binance (USDT)</button>"
+     "<div class=mu style=\"margin-top:8px;text-align:center\">For Bangladesh, Pakistan &amp; other countries &middot; 1 USDT = {{CURRENCY}}{{bn_rate|money}} &middot; credited automatically, 24/7</div>{% endif %}</form>")
+_del("wallet_pay.html", "<div style=\"font-size:38px;font-weight:800;text-align:left\">{{CURRENCY}}{{(t.pay_amount or t.amount)|money}}</div>",
+     "<div style=\"font-size:38px;font-weight:800;text-align:left\">{% if t.provider=='binance' %}{{'%.2f'|format(t.pay_amount)}} USDT <span class=mu style=\"font-size:15px\">= {{CURRENCY}}{{t.amount|money}}</span>{% else %}{{CURRENCY}}{{(t.pay_amount or t.amount)|money}}{% endif %}</div>")
+_del("wallet_pay.html", "<div>Scan and pay exactly <b>{{CURRENCY}}{{(t.pay_amount or t.amount)|money}}</b>",
+     "<div>{% if t.provider=='binance' %}Open <b>Binance</b> app &rarr; Scan, and pay exactly <b>{{'%.2f'|format(t.pay_amount)}} USDT</b>{% else %}Scan and pay exactly <b>{{CURRENCY}}{{(t.pay_amount or t.amount)|money}}</b>{% endif %}")
+_del("wallet_pay.html", "{% if checkout and not qr_svg and not t.qr_url %}", "{% if checkout and (t.provider=='binance' or (not qr_svg and not t.qr_url)) %}")
+_del("wallet_pay.html", "<p class=mu>Download the QR to pay from another device. Verification runs automatically for 5 minutes, even after you leave this page.</p>",
+     "<p class=mu>{% if t.provider=='binance' %}You can also tap <b>Open payment page</b> to pay in a browser. Verification runs automatically for 1 hour, any time of the day, even after you leave this page.{% else %}Download the QR to pay from another device. Verification runs automatically for 5 minutes, even after you leave this page.{% endif %}</p>")
+_del("admin_gateway.html", "{% if test %}<div class=card><h3>{{test.who}} test</h3>",
+     """<div class=card><h3>Binance Pay (USDT) &mdash; automatic</h3>
+<p class=mu>Customers (Bangladesh, Pakistan, other countries) pay in USDT through Binance. The payment is verified automatically with a signed Binance check and the balance is added at once, day or night.</p>
+<form method=post><input type=hidden name=action value=save_bn>
+<p class=mu>Merchant API Key{% if bn_tail %} &mdash; saved (ends with <code>{{bn_tail}}</code>). Leave empty to keep it.{% endif %}</p><input name=bn_key type=password autocomplete=off placeholder="Binance Pay API Key" style="width:100%">
+<p class=mu style="margin-top:10px">Merchant Secret Key{% if bn_sec %} &mdash; saved. Leave empty to keep it.{% endif %}</p><input name=bn_secret type=password autocomplete=off placeholder="Binance Pay Secret Key" style="width:100%">
+<p class=mu style="margin-top:10px">Rate: how many {{CURRENCY}} = 1 USDT (add your margin here)</p><input name=bn_rate value="{{bn_rate or ''}}" inputmode=decimal placeholder="e.g. 92" style="width:160px">
+<label class=mu style="display:flex;gap:8px;align-items:center;margin-top:12px"><input type=checkbox name=bn_on value=1 {{'checked' if bn_on}} style="width:auto"> Show &ldquo;Pay with Binance&rdquo; to customers</label>
+<button class=g style="margin-top:12px">{{ic('save')}} Save Binance</button></form>
+<form method=post style="margin-top:10px"><input type=hidden name=action value=test_bn><button>{{ic('qr')}} Test connection (1 USDT order, not credited)</button></form>
+<p class=hint>Webhook URL (set it in Binance Merchant Portal &rarr; Developers &rarr; Webhooks for instant confirmation; without it the site still checks every few seconds): <code>{{bn_hook}}</code></p></div>
+{% if test %}<div class=card><h3>{{test.who}} test</h3>""")
+_del("admin_gateway.html", "{{'My gateway' if t.provider=='pgw' else", "{{'Binance (USDT)' if t.provider=='binance' else 'My gateway' if t.provider=='pgw' else")
+
+_AL = """<div class=card><h3>{{ic('bell',20)}} Telegram alerts <span class="pill {{'g' if r.tg_alert else 'e'}}">{{'ON' if r.tg_alert else 'OFF'}}</span></h3>
+<p class=mu>When ON, this account gets a bot message for every purchase (panel or API), balance added and low balance. When OFF, nothing is sent to him.</p>
+<form class=row method=post><input type=hidden name=action value=tg_old><input name=tg_chat value="{{r.tg_chat or ''}}" list=seenids placeholder="Telegram Chat ID (numbers)" inputmode=numeric style="flex:1;min-width:170px"><button>Save ID</button>
+<datalist id=seenids>{% for s in seen %}<option value="{{s.chat_id}}">{{s.name}}</option>{% endfor %}</datalist></form>
+<form class=row method=post style="margin-top:8px"><input type=hidden name=action value=tg_alert_toggle><button class="{{'r' if r.tg_alert else 'g'}}">{{'Turn alerts OFF' if r.tg_alert else 'Turn alerts ON'}}</button></form>
+{% if r.tg_chat %}<form class=row method=post style="margin-top:8px"><input type=hidden name=action value=tg_test_old><button class=o>Send test message</button></form>{% endif %}
+<form class=row method=post style="margin-top:8px"><input type=hidden name=action value=tg_low><input name=low_bal type=number step=any min=0 value="{{50 if r.low_bal is none else r.low_bal|int}}" style="width:110px"><button class=o>Save low balance limit</button><span class=mu>Low balance alert below this amount (50 = default)</span></form></div>
+"""
+_k = "<div class=card><h3>Change Password</h3>"
+assert _k in T["admin_reseller.html"]
+T["admin_reseller.html"] = T["admin_reseller.html"].replace(_k, _AL + _k, 1)
+
 TEMPLATES = T

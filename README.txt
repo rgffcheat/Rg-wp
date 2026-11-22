@@ -1,3 +1,17 @@
+---- v18.1 (bot alerts for resellers are back) ----
+Admin > Resellers > Manage > "Telegram alerts": save the reseller's Telegram Chat ID, then press "Turn alerts ON".
+  ON  = he gets a bot message for every purchase (panel or API: product, user, validity, price, current balance, key), every balance added, and a LOW BALANCE alert when his balance is under the limit (default 50).
+  OFF = nothing is sent to him (the admin copy still arrives). Default for everybody is OFF until you switch it on.
+
+---- v18 (speed + no page refresh) ----
+SLOW SITE FIX: the admin background picture (up to 12 MB) was read from the database on EVERY page, and the product / plan lists ran 2-3 database queries per plan.
+  Now: settings are cached in memory, lists are built with 4 queries in total, database indexes added, pages are gzip-compressed (about 30x smaller), keys are added in one go.
+NO PAGE REFRESH: every Save / Delete / Add / Move / Hide button inside the admin and reseller pages now works in the background (file nav.js).
+  Only the page content changes, the scroll position stays, and a small message pops up on top ("Product name saved" ...). Confirm boxes still work.
+KEEP-ALIVE (Render): the site pings its own /health every 4 minutes (KEEP_ALIVE_INTERVAL seconds, default 240). It only runs when RENDER_EXTERNAL_URL exists, so on Railway it stays off.
+  Extra safety: add https://YOUR-DOMAIN/health to a free uptime monitor (UptimeRobot / cron-job.org) every 4-5 minutes. A site that is already asleep cannot wake itself.
+RUN ON ONE PLATFORM AT A TIME: Render uses Procfile / render.yaml.txt, Railway uses railway.json. Never run the same Telegram bot token on both.
+
 RENDER DEPLOY
 1. Upload all these files to a GitHub repo.
 2. Render > New > Web Service > connect repo (runtime Python).
@@ -259,3 +273,15 @@ ADMIN LOGIN: no 6-digit code any more. Username + password -> (first time: conne
   No "ADMIN LOGIN" alert when the admin logs in.
 RESELLER: no login code. New device still needs admin approval. Reseller bot gets ONLY: NEW PURCHASE, BALANCE ADDED, LOW BALANCE.
 ADMIN gets: reseller login, balance added, purchases, AUTO PRICE increases, device requests (+ new user / upgrade info messages).
+
+---- v17.10 (part 3) ----
+Resellers and users are NOT linked to Telegram at all any more (no Chat ID field, no link page, no messages to them).
+Only the admin is linked to the bot: admin login approval, admin alerts, database backups.
+BACKUP RESTORE: restoring a backup keeps this server's bot token / admin chat and clears every reseller/user Telegram link,
+so old links never come back. (Old links in the database are also wiped at every start.)
+
+---- v17.10 (part 4: BINANCE PAY, USDT) ----
+Admin > Gateway > "Binance Pay (USDT)": paste Merchant API Key + Secret, set the rate (Rs per 1 USDT), tick "Show Pay with Binance", Save, then "Test connection".
+Binance Merchant Portal > Developers > Webhooks: set the URL shown there (/bnpay/webhook) for instant confirmation (optional - the site also checks every 5 s).
+Customer: Add balance > choose amount > "Pay with Binance (USDT)" > pays the USDT shown > balance is added automatically, any hour.
+Safety: balance is added ONLY after a signed Binance "Query Order" says PAID with the right currency and amount; one order can be credited only once.
