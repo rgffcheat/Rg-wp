@@ -3133,10 +3133,12 @@ def admin_products():
 
 @app.errorhandler(404)
 def admin_404(e):
-    """v18.2: a missing admin page (deleted plan, stale link after a restart) opens Products with a message instead of a bare 'Not Found'."""
-    if request.path.startswith("/admin/") and session.get("admin") and request.method in ("GET", "POST"):
-        flash("That page / plan no longer exists - opened Products instead.", "err")
-        return redirect("/admin/products")
+    """v18.3: a missing admin page (deleted plan, stale link after a restart) never shows a bare 'Not Found'."""
+    if request.path.startswith("/admin/") and request.method in ("GET", "POST"):
+        if session.get("admin"):
+            flash("That page / plan no longer exists - opened Products instead.", "err")
+            return redirect("/admin/products")
+        return redirect("/admin/login")
     return e
 
 
@@ -3144,29 +3146,38 @@ def admin_404(e):
 @admin_required
 def admin_stock(pid):
     pl = q("SELECT pl.*, pr.name pname FROM plans pl JOIN products pr ON pr.id=pl.product_id WHERE pl.id=?",
-           (pid,), one=True) or abort(404)
+           (pid,), one=True)
+    if not pl:
+        flash("This plan no longer exists - opened Products instead.", "err")
+        return redirect("/admin/products")
     if request.method == "POST":
         a = request.form.get("action")
-        if a == "add":
-            keys = [k.strip() for k in request.form.get("keys", "").splitlines() if k.strip()]
-            now = int(time.time())
-            c_ = db()
-            try:
-                c_.executemany("INSERT INTO stock(plan_id,key,created) VALUES(?,?,?)", [(pid, k, now) for k in keys])
-                c_.commit()
-            finally:
-                c_.close()
-            flash("%d key(s) added" % len(keys), "ok")
-        elif a == "edit":
-            q("UPDATE stock SET key=? WHERE id=? AND plan_id=? AND used=0",
-              (request.form.get("key", "").strip(), int(request.form["id"]), pid), commit=True)
-            flash("Key updated", "ok")
-        elif a == "delete":
-            q("DELETE FROM stock WHERE id=? AND plan_id=?", (int(request.form["id"]), pid), commit=True)
-            flash("Key deleted", "ok")
-        elif a == "clear_used":
-            q("DELETE FROM stock WHERE plan_id=? AND used=1", (pid,), commit=True)
-            flash("Used keys cleared", "ok")
+        try:
+            if a == "add":
+                keys = [k.strip() for k in (request.form.get("keys", "") or "").replace("\r", "\n").split("\n") if k.strip()]
+                if not keys:
+                    flash("Paste at least one key", "err")
+                else:
+                    now = int(time.time())
+                    c_ = db()
+                    try:
+                        c_.executemany("INSERT INTO stock(plan_id,key,created) VALUES(?,?,?)", [(pid, k, now) for k in keys])
+                        c_.commit()
+                    finally:
+                        c_.close()
+                    flash("%d key(s) added" % len(keys), "ok")
+            elif a == "edit":
+                q("UPDATE stock SET key=? WHERE id=? AND plan_id=? AND used=0",
+                  (request.form.get("key", "").strip(), int(request.form["id"]), pid), commit=True)
+                flash("Key updated", "ok")
+            elif a == "delete":
+                q("DELETE FROM stock WHERE id=? AND plan_id=?", (int(request.form["id"]), pid), commit=True)
+                flash("Key deleted", "ok")
+            elif a == "clear_used":
+                q("DELETE FROM stock WHERE plan_id=? AND used=1", (pid,), commit=True)
+                flash("Used keys cleared", "ok")
+        except Exception as e:
+            flash("Could not save: %s" % e, "err")
         return redirect("/admin/stock/%d" % pid)
     rows = q("SELECT * FROM stock WHERE plan_id=? ORDER BY used, id DESC", (pid,))
     return render_template("admin_stock.html", pl=pl, rows=rows, page="products")

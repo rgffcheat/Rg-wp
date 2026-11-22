@@ -29,7 +29,7 @@
   function swap(html, url, same) {
     var d = new DOMParser().parseFromString(html, 'text/html');
     var nw = d.querySelector('.wrap'), ow = document.querySelector('.wrap');
-    if (!nw || !ow) { document.open(); document.write(html); document.close(); return; }
+    if (!nw || !ow) { location.reload(); return; }
     var y = window.scrollY, scripts = Array.prototype.slice.call(nw.querySelectorAll('script'));
     var flashes = Array.prototype.slice.call(nw.querySelectorAll(':scope > .flash'));
     flashes.forEach(function (f) { toast(f.textContent.trim(), /err/.test(f.className) ? 'err' : 'ok'); f.remove(); });
@@ -53,6 +53,11 @@
       }
       var here = location.pathname, there = new URL(res.url).pathname;
       return res.text().then(function (html) {
+        if (!res.ok) {                                                   /* error page (404 / 500): keep the current page, just tell the user */
+          if (res.status === 404 || res.status === 401 || res.status === 403) { toast('Page not found - opening Products', 'err'); setTimeout(function () { location.assign('/admin/products'); }, 900); }
+          else { toast('Server error (' + res.status + ') - please try again', 'err'); }
+          return;
+        }
         if (res.redirected && there !== here) { location.assign(res.url); return; }       /* went to another page: open it normally */
         if (res.redirected) history.replaceState(null, '', res.url);
         swap(html, res.url, true);

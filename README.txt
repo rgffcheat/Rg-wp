@@ -1,3 +1,6 @@
+---- v18.3 ----
+Fixed: adding keys on the Keys page could end on a bare "Not Found" screen. Missing admin pages now open Products with a message, and error pages never replace the screen any more.
+
 ---- v18.2 ----
 TAHIR API > All Products: "Import selected" was broken (it always said nothing selected) - fixed. New button "Import NEW only" adds just the plans that are not on your site yet (it asks the API for its newest list first).
   The product list now refreshes itself when it is older than 5 minutes, so new provider products show up as "New" without pressing Refresh.
