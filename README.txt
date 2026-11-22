@@ -1,3 +1,7 @@
+---- v18.4 ----
+Add Balance (users + resellers): new "Customize" button - type your own amount (default min 10, max 100000; admin can change the minimum with setting wallet_custom_min) and the UPI / Binance QR is created for that amount.
+Keys page: the Add Keys form now sends as a normal page submit (no background send), so keys are always saved.
+
 ---- v18.3 ----
 Fixed: adding keys on the Keys page could end on a bare "Not Found" screen. Missing admin pages now open Products with a message, and error pages never replace the screen any more.
 

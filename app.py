@@ -2602,7 +2602,7 @@ def my_topup(tid):
 def wallet():
     tops = q("SELECT * FROM topups WHERE reseller_id=? AND purpose='wallet' ORDER BY id DESC LIMIT 8", (request.r["id"],))
     return render_template("wallet.html", r=request.r, amts=wallet_amounts(), tops=tops,
-                           ready=gw_is_ready(), bn_ok=bn_ready(), bn_rate=bn_conf()[2], page="wallet")
+                           cmin=custom_min(), cmax=CUSTOM_MAX, ready=gw_is_ready(), bn_ok=bn_ready(), bn_rate=bn_conf()[2], page="wallet")
 
 
 def start_payment(rid, amt, purpose, method=""):
@@ -2663,11 +2663,22 @@ def start_payment(rid, amt, purpose, method=""):
               exp or now + 300, min(max(now + 300, exp), now + 1800), "fam", purpose), commit=True)
 
 
+CUSTOM_MAX = 100000
+
+
+def custom_min():
+    return max(int(num(get_setting("wallet_custom_min", "10"), 10)), 1)
+
+
 @app.route("/wallet/create", methods=["POST"])
 @reseller_required
 def wallet_create():
     amt = int(num(request.form.get("amount")))
-    if amt not in wallet_amounts():
+    if request.form.get("custom") == "1":
+        if not (custom_min() <= amt <= CUSTOM_MAX):
+            flash("Enter an amount from %d to %d" % (custom_min(), CUSTOM_MAX), "err")
+            return redirect("/wallet")
+    elif amt not in wallet_amounts():
         flash("Please choose one of the listed amounts", "err")
         return redirect("/wallet")
     try:
@@ -5069,6 +5080,31 @@ app.jinja_env.globals["user_price_of"] = user_price_of
 @app.context_processor
 def inject_site():
     return dict(site_mode=get_setting("site_mode", "dark"), BRAND=brand_name())
+
+# ---- v18.4: "Customize" amount button on Add Balance (users + resellers) and plain-POST key form
+def _patch_tpl(name, old, new):
+    t = TEMPLATES.get(name, "")
+    if old in t and new not in t:
+        TEMPLATES[name] = t.replace(old, new, 1)
+
+
+_patch_tpl("wallet.html", "{% endfor %}</div>\n<input type=hidden name=amount id=am",
+           "{% endfor %}<button type=button class=\"amt\" id=cbtn data-a=\"\">{{ic('qr',16)}} Customize</button></div>\n"
+           "<div id=cbox style=\"display:none;margin:10px 0\"><div class=mu style=\"margin-bottom:6px\">Enter your own amount ({{CURRENCY}}{{cmin}} - {{CURRENCY}}{{cmax}})</div>"
+           "<input type=number id=cin inputmode=numeric min=\"{{cmin}}\" max=\"{{cmax}}\" step=1 placeholder=\"Amount\" style=\"width:100%;font-size:18px\"></div>\n"
+           "<input type=hidden name=custom id=cflag value=0>\n<input type=hidden name=amount id=am")
+_patch_tpl("wallet.html", "</script>\n{% if tops %}",
+           "</script>\n<script>(function(){var am=document.getElementById('am'),fl=document.getElementById('cflag'),bx=document.getElementById('cbox'),"
+           "bt=document.getElementById('cbtn'),inp=document.getElementById('cin');if(!bt)return;var first=document.querySelector('.amt');"
+           "function sync(){am.value=inp.value||'';fl.value='1'}"
+           "bt.addEventListener('click',function(){bx.style.display='block';fl.value='1';sync();inp.focus()});"
+           "document.querySelectorAll('.amt').forEach(function(b){if(b!==bt)b.addEventListener('click',function(){bx.style.display='none';fl.value='0'})});"
+           "inp.addEventListener('input',sync);"
+           "var f=am.form;f.addEventListener('submit',function(e){if(fl.value==='1'){var v=parseInt(inp.value,10);"
+           "if(!(v>={{cmin}}&&v<={{cmax}})){e.preventDefault();if(window.rgToast)rgToast('Enter an amount from {{cmin}} to {{cmax}}','err');else alert('Enter an amount from {{cmin}} to {{cmax}}')}}})})()</script>\n{% if tops %}")
+# key form: normal POST with explicit action (no background submit)
+_patch_tpl("admin_stock.html", "<form method=post><input type=hidden name=action value=add>",
+           "<form method=post action=\"/admin/stock/{{pl.id}}\" data-noajax><input type=hidden name=action value=add>")
 
 app.jinja_env.loader = DictLoader(TEMPLATES)
 
