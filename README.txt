@@ -1,3 +1,8 @@
+---- v18.2 ----
+TAHIR API > All Products: "Import selected" was broken (it always said nothing selected) - fixed. New button "Import NEW only" adds just the plans that are not on your site yet (it asks the API for its newest list first).
+  The product list now refreshes itself when it is older than 5 minutes, so new provider products show up as "New" without pressing Refresh.
+A missing admin page (for example the Keys page of a deleted plan) now opens Products with a message instead of a bare "Not Found".
+
 ---- v18.1 (bot alerts for resellers are back) ----
 Admin > Resellers > Manage > "Telegram alerts": save the reseller's Telegram Chat ID, then press "Turn alerts ON".
   ON  = he gets a bot message for every purchase (panel or API: product, user, validity, price, current balance, key), every balance added, and a LOW BALANCE alert when his balance is under the limit (default 50).

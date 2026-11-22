@@ -314,4 +314,8 @@ _k = "<div class=card><h3>Change Password</h3>"
 assert _k in T["admin_reseller.html"]
 T["admin_reseller.html"] = T["admin_reseller.html"].replace(_k, _AL + _k, 1)
 
+_old = """<button class=g name=scope value=sel>{{ic('plus')}} Import selected</button>"""
+assert _old in T["admin_mapi_products.html"]
+T["admin_mapi_products.html"] = T["admin_mapi_products.html"].replace(_old, """<button class=g name=scope value=new>{{ic('plus')}} Import NEW only</button>""" + _old, 1)
+
 TEMPLATES = T

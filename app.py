@@ -3131,6 +3131,15 @@ def admin_products():
 
 
 
+@app.errorhandler(404)
+def admin_404(e):
+    """v18.2: a missing admin page (deleted plan, stale link after a restart) opens Products with a message instead of a bare 'Not Found'."""
+    if request.path.startswith("/admin/") and session.get("admin") and request.method in ("GET", "POST"):
+        flash("That page / plan no longer exists - opened Products instead.", "err")
+        return redirect("/admin/products")
+    return e
+
+
 @app.route("/admin/stock/<int:pid>", methods=["GET", "POST"])
 @admin_required
 def admin_stock(pid):
@@ -3851,7 +3860,7 @@ def admin_main_api_products():
         set_setting("markup_user", ("%g" % mu))
         scope = request.form.get("scope")
         try:
-            cat = load_catalog(refresh=(scope == "sync"))
+            cat = load_catalog(refresh=(scope in ("sync", "new")))      # "new" always asks the API for its newest list
         except Exception as e:
             flash("Could not load products: %s" % e, "err")
             return redirect("/admin/main-api/products")
@@ -3872,10 +3881,27 @@ def admin_main_api_products():
                     n += 1
             flash("Prices updated for %d imported plan(s): reseller +%g%%, user +%g%%." % (n, mr, mu), "ok")
             return redirect("/admin/main-api/products")
+        have = set()
+        for r_ in q("SELECT prov_pid FROM plans WHERE prov_src='tahir'"):
+            try:
+                have.add(int(r_[0]))
+            except (TypeError, ValueError):
+                pass
         if scope == "all":
             ids = list(rows)
-        else:
-            ids = [str(x) for x in request.form.getlist("pid") if str(x) in rows]
+        elif scope == "new":                     # v18.2: only plans that are not on the site yet
+            ids = [pid_ for pid_ in rows if pid_ not in have]
+            if not ids:
+                flash("No new products - everything from the Tahir API is already on your site.", "ok")
+                return redirect("/admin/main-api/products")
+        else:                                    # selected (plan ids are numbers, the form sends text)
+            ids = []
+            for x in request.form.getlist("pid"):
+                try:
+                    if int(x) in rows and int(x) not in ids:
+                        ids.append(int(x))
+                except (TypeError, ValueError):
+                    pass
         if not ids:
             flash("Nothing selected. Tick the products / plans you want to add.", "err")
             return redirect("/admin/main-api/products")
@@ -3912,7 +3938,12 @@ def admin_main_api_products():
         return redirect("/admin/main-api/products")
     cat, err = None, None
     try:
-        cat = load_catalog(refresh=bool(request.args.get("refresh")))
+        stale = True
+        try:
+            stale = time.time() - int(json.loads(get_setting("tahir_catalog")).get("ts") or 0) > 300     # v18.2: new products show up by themselves
+        except (ValueError, AttributeError, TypeError):
+            pass
+        cat = load_catalog(refresh=bool(request.args.get("refresh")) or stale)
     except Exception as e:
         err = str(e)
         try:
@@ -3921,7 +3952,7 @@ def admin_main_api_products():
             cat = None
     if err:
         flash("Could not load products: %s" % err, "err")
-    mine = {r["prov_pid"]: r for r in q("SELECT prov_pid, price, user_price FROM plans WHERE prov_src='tahir'")}
+    mine = {int(r["prov_pid"]): r for r in q("SELECT prov_pid, price, user_price FROM plans WHERE prov_src='tahir' AND prov_pid IS NOT NULL")}
     groups = []
     for p in (cat or {}).get("products", []):
         plans = []
