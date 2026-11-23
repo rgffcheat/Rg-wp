@@ -1,3 +1,6 @@
+---- v18.7 ----
+Admin panel speed: removed the always-moving blurred background blobs, the blur on every card, and off-screen cards are no longer painted. (Phone test: scrolling the Products page 31 -> 60 fps.)
+
 ---- v18.6 ----
 FIXED the main bug: every admin form has a hidden field named "action", so the background submit (nav.js) posted to a wrong address (Not Found) and nothing was saved - product rename, position, new product, plans, etc. nav.js now reads the form address correctly.
 

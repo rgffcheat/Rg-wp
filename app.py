@@ -368,6 +368,8 @@ def new_api_key():
 
 
 def fmt(ts):
+    if not ts:
+        return "-"
     return time.strftime("%d %b %Y %H:%M", time.gmtime(ts + TZ_OFFSET))
 
 
@@ -5173,6 +5175,17 @@ TEMPLATES["admin_manual_keys.html"] = """{% extends 'abase.html' %}{% block c %}
 {% else %}<div class=card>No products yet.</div>{% endfor %}{% endif %}{% endblock %}"""
 _patch_tpl("abase.html", '<a href="/admin/products" class="{{\'on\' if page==\'products\'}}">Products</a>',
            '<a href="/admin/products" class="{{\'on\' if page==\'products\'}}">Products</a><a href="/admin/manual-keys" class="{{\'on\' if page==\'mkeys\'}}">Manual Keys</a>')
+
+# ---- v18.7: admin panel speed - no always-animated blurred blobs, no blur on every card, skip painting off-screen cards
+_ADMIN_FAST_CSS = ("/* v18.7 speed */body::before,body::after{animation:none!important;filter:none!important;will-change:auto}"
+                   "body::before{background:radial-gradient(circle,var(--ac) 0%,transparent 70%)!important}"
+                   "body::after{background:radial-gradient(circle,var(--ac2) 0%,transparent 70%)!important}"
+                   ".card,.stat,.flash{backdrop-filter:none!important;-webkit-backdrop-filter:none!important}"
+                   ".card{content-visibility:auto;contain-intrinsic-size:auto 260px}"
+                   "button:hover,.btn:hover{filter:none!important}")
+_t = TEMPLATES.get("abase.html", "")
+if "v18.7 speed" not in _t and "</style>" in _t:
+    TEMPLATES["abase.html"] = _t.replace("</style>", _ADMIN_FAST_CSS + "</style>", 1)
 
 app.jinja_env.loader = DictLoader(TEMPLATES)
 
