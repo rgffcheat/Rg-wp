@@ -68,8 +68,9 @@
   document.addEventListener('submit', function (e) {
     var f = e.target;
     if (e.defaultPrevented || !(f instanceof HTMLFormElement) || busy) { if (busy && f instanceof HTMLFormElement && !e.defaultPrevented && f.closest('.wrap')) e.preventDefault(); return; }
-    if ((f.method || 'get').toLowerCase() !== 'post' || f.target || f.hasAttribute('data-noajax') || !f.closest('.wrap')) return;
-    var act = new URL(f.action || location.href, location.href);
+    /* v18.6: read attributes with getAttribute - a form that has a field named "action" (every admin form does) made f.action the <input> element, so the background POST went to /admin/[object HTMLInputElement] = Not Found and nothing was saved */
+    if ((f.getAttribute('method') || 'get').toLowerCase() !== 'post' || f.getAttribute('target') || f.hasAttribute('data-noajax') || !f.closest('.wrap')) return;
+    var act = new URL(f.getAttribute('action') || location.href, location.href);
     if (act.origin !== location.origin) return;
     e.preventDefault();
     var fd; try { fd = new FormData(f, e.submitter || undefined); } catch (x) { fd = new FormData(f); if (e.submitter && e.submitter.name) fd.append(e.submitter.name, e.submitter.value); }

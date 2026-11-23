@@ -3194,6 +3194,57 @@ def admin_stock(pid):
     return render_template("admin_stock.html", pl=pl, rows=rows, page="products")
 
 
+# ---- v18.5: separate "Manual Keys" section: pick a product -> its plans -> paste keys (plain page, no background submit)
+@app.route("/admin/manual-keys")
+@admin_required
+def admin_manual_keys():
+    stock_n = {r[0]: r[1] for r in q("SELECT plan_id, COUNT(*) FROM stock WHERE used=0 GROUP BY plan_id")}
+    prods = q("SELECT * FROM products ORDER BY (CASE WHEN pos>0 THEN pos ELSE id END), id")
+    plans_by = {}
+    for pl in q("SELECT * FROM plans ORDER BY (CASE WHEN hours>0 THEN hours*3600 ELSE days*86400 END), id"):
+        plans_by.setdefault(pl["product_id"], []).append(dict(pl=pl, stock=stock_n.get(pl["id"], 0)))
+    sel = int(num(request.args.get("p"), 0))
+    cur = next((p for p in prods if p["id"] == sel), None)
+    rows = [dict(p=p, n=len(plans_by.get(p["id"], [])), stock=sum(x["stock"] for x in plans_by.get(p["id"], [])))
+            for p in prods]
+    return render_template("admin_manual_keys.html", rows=rows, cur=cur, plans=plans_by.get(sel, []) if cur else [],
+                           page="mkeys")
+
+
+@app.route("/admin/manual-keys/add", methods=["POST"])
+@admin_required
+def admin_manual_keys_add():
+    try:
+        plid = int(request.form.get("plan_id", "0"))
+    except ValueError:
+        plid = 0
+    pl = q("SELECT * FROM plans WHERE id=?", (plid,), one=True)
+    if not pl:
+        flash("Plan not found", "err")
+        return redirect("/admin/manual-keys")
+    back = "/admin/manual-keys?p=%d" % pl["product_id"]
+    keys = [k.strip() for k in (request.form.get("keys", "") or "").replace("\r", "\n").split("\n") if k.strip()]
+    if not keys:
+        flash("Paste at least one key", "err")
+        return redirect(back)
+    try:
+        now = int(time.time())
+        c_ = db()
+        try:
+            c_.executemany("INSERT INTO stock(plan_id,key,created) VALUES(?,?,?)", [(plid, k, now) for k in keys])
+            c_.commit()
+        finally:
+            c_.close()
+        msg = "%d key(s) added to %s" % (len(keys), pl["name"])
+        if request.form.get("make_manual") and (pl["mode"] or "random") in ("random", "api"):
+            q("UPDATE plans SET mode='stock' WHERE id=?", (plid,), commit=True)
+            msg += " - plan switched to Manual keys"
+        flash(msg, "ok")
+    except Exception as e:
+        flash("Could not save keys: %s" % e, "err")
+    return redirect(back)
+
+
 @app.route("/admin/plan-api/<int:pid>", methods=["GET", "POST"])
 @admin_required
 def admin_plan_api(pid):
@@ -5105,6 +5156,23 @@ _patch_tpl("wallet.html", "</script>\n{% if tops %}",
 # key form: normal POST with explicit action (no background submit)
 _patch_tpl("admin_stock.html", "<form method=post><input type=hidden name=action value=add>",
            "<form method=post action=\"/admin/stock/{{pl.id}}\" data-noajax><input type=hidden name=action value=add>")
+
+TEMPLATES["admin_manual_keys.html"] = """{% extends 'abase.html' %}{% block c %}
+{% if cur %}<a href="/admin/manual-keys">{{ic('back',16)}} All products</a><h2>{{ic('key',24)}} {{cur.name}}</h2>
+<div class=mu>Paste keys under the plan you want (one key per line).</div>
+{% for e in plans %}{% set pl=e.pl %}<div class=card><div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap"><h3>{{pl.name}}</h3>
+<span><span class="pill p">{{ {'stock':'Manual keys','api':'External API','random':'Auto-generate','provider':'Main API'}[pl.mode or 'random'] }}</span> <span class="pill c">{{e.stock}} available</span></span></div>
+{% if (pl.mode or 'random')=='provider' %}<div class=mu>This plan gets its keys from a provider API, so manual keys are not used for it.</div>{% endif %}
+<form method=post action="/admin/manual-keys/add" data-noajax><input type=hidden name=plan_id value="{{pl.id}}">
+<textarea name=keys placeholder="One key per line" required style="width:100%;min-height:90px"></textarea>
+{% if (pl.mode or 'random') in ('random','api') %}<label class=mu style="display:flex;gap:8px;align-items:center;margin-top:8px"><input type=checkbox name=make_manual value=1 checked> Also switch this plan to "Manual keys"</label>{% endif %}
+<div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:8px"><button class=g>{{ic('plus')}} Add Keys</button><a class=btn href="/admin/stock/{{pl.id}}">{{ic('key',16)}} View / edit keys</a></div></form></div>
+{% else %}<div class=card>No plans in this product yet. Add a plan on the Products page first.</div>{% endfor %}
+{% else %}<h2>{{ic('key',24)}} Manual Keys</h2><div class=mu>Choose a product, then add keys to its plans.</div>
+{% for e in rows %}<a class=card href="/admin/manual-keys?p={{e.p.id}}" style="display:flex;justify-content:space-between;align-items:center;gap:8px;text-decoration:none;color:inherit"><b>{{e.p.name}}</b><span><span class="pill p">{{e.n}} plans</span> <span class="pill c">{{e.stock}} keys</span></span></a>
+{% else %}<div class=card>No products yet.</div>{% endfor %}{% endif %}{% endblock %}"""
+_patch_tpl("abase.html", '<a href="/admin/products" class="{{\'on\' if page==\'products\'}}">Products</a>',
+           '<a href="/admin/products" class="{{\'on\' if page==\'products\'}}">Products</a><a href="/admin/manual-keys" class="{{\'on\' if page==\'mkeys\'}}">Manual Keys</a>')
 
 app.jinja_env.loader = DictLoader(TEMPLATES)
 

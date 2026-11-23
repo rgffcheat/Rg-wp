@@ -1,3 +1,9 @@
+---- v18.6 ----
+FIXED the main bug: every admin form has a hidden field named "action", so the background submit (nav.js) posted to a wrong address (Not Found) and nothing was saved - product rename, position, new product, plans, etc. nav.js now reads the form address correctly.
+
+---- v18.5 ----
+New admin menu "Manual Keys": pick a product (all your hacks are listed), open it, and paste keys under any of its plans. Normal page submit, separate from the Products page. Option to switch the plan to Manual keys at the same time.
+
 ---- v18.4 ----
 Add Balance (users + resellers): new "Customize" button - type your own amount (default min 10, max 100000; admin can change the minimum with setting wallet_custom_min) and the UPI / Binance QR is created for that amount.
 Keys page: the Add Keys form now sends as a normal page submit (no background send), so keys are always saved.
