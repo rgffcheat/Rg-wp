@@ -35,10 +35,20 @@ T["admin_vsh.html"] = """{% extends 'abase.html' %}{% block c %}{% set page2='c'
 {% endblock %}"""
 
 T["admin_vsh_products.html"] = """{% extends 'abase.html' %}{% block c %}{% set page2='p' %}<h2>{{ic('box',24)}} VIP Seller Hub &mdash; All Products</h2>""" + VTABS + """
+<div class=card><h3>{{ic('wallet',20)}} Auto Price (VIP Seller Hub) <span class="pill {{'a' if ap.on else 'e'}}">{{'ON' if ap.on else 'OFF'}}</span></h3>
+<p class=mu>When VIP Seller Hub RAISES the price of a plan you imported, your Reseller and User prices go up automatically so they are never below <b>new price + the % below</b>. Prices are only raised, never lowered. Checked every {{ap.mins}} minutes and every time this list refreshes.</p>
+<form method=post><input type=hidden name=action value=ap_save>
+<label style="display:flex;gap:8px;align-items:center;margin:8px 0"><input type=checkbox name=ap_on value=1 style="width:auto" {{'checked' if ap.on}}> Auto price for VIP Seller Hub is ON</label>
+<div style="display:flex;gap:12px;flex-wrap:wrap;align-items:center">
+<label class=mu>Reseller = new price + <input name=ap_pr type=number step=any min=0 value="{{ap.pr|money}}" style="width:80px"> %</label>
+<label class=mu>User = new price + <input name=ap_pu type=number step=any min=0 value="{{ap.pu|money}}" style="width:80px"> %</label></div>
+<button class=g style="margin-top:10px">{{ic('check')}} Save</button></form>
+<form method=post style="margin-top:8px"><input type=hidden name=action value=ap_run><button class=o>{{ic('bolt')}} Check VIP prices now</button></form>
+{% if ap_st %}<div class=mu style="margin-top:8px">Last check: {{ap_st.ts|dt}} &mdash; {{ap_st.checked}} plan(s) checked, {{ap_st.changed}} raised.</div>{% for e in ap_st.errors %}<div class=mu style="color:#f87171">{{e}}</div>{% endfor %}{% endif %}</div>
 {% if not cat %}<div class=card>No products yet. Connect the API first (Connection tab), then press Refresh.<br><br><a class=btn href="/admin/vsh/products?refresh=1">Refresh from API</a></div>
 {% else %}
 <form method=post>
-<div class=card><div class=mu>Tick the products (or single plans) you want to sell, set your percentage, then press <b>Import selected</b>. Cost = the price on VIP Seller Hub.</div>
+<div class=card><div class=mu>Every card is ONE hack with all its plans. Press <b>Import whole product</b> on a card to add all its plans at once, or tick several products and press <b>Import selected</b>. Cost = the price on VIP Seller Hub.</div>
 <div style="display:flex;gap:12px;flex-wrap:wrap;align-items:center;margin-top:12px">
 <label class=mu>Reseller price = cost + <input name=mk_res id=mkr type=number step=any min=0 value="{{mr|money}}" style="width:80px"> %</label>
 <label class=mu>User price = cost + <input name=mk_user id=mku type=number step=any min=0 value="{{mu|money}}" style="width:80px"> %</label></div>
@@ -49,12 +59,19 @@ T["admin_vsh_products.html"] = """{% extends 'abase.html' %}{% block c %}{% set 
 <button type=submit name=scope value=sync class=o onclick="return confirm('Re-price every imported plan with fresh costs and these percentages?')">Sync prices</button>
 <a class=btn href="/admin/vsh/products?refresh=1" style="background:transparent;border:1px solid var(--bd);box-shadow:none">Refresh</a>
 <label class=mu style="margin-left:auto;display:flex;align-items:center;gap:6px"><input type=checkbox id=selall style="width:auto"> Select all</label></div>
-<div class=mu style="margin-top:8px">Fetched {{cat.product_count or groups|length}} products / {{cat.variant_count or 0}} variants. List fetched: {{cat.ts|dt}} &middot; Edit single prices later in <a href="/admin/products">Products</a>.</div></div>
-{% for g in groups %}<div class=card><div style="display:flex;justify-content:space-between;align-items:center"><h3>{{g.name}}</h3><label class=mu style="display:flex;align-items:center;gap:6px"><input type=checkbox class=ga style="width:auto"> all</label></div>
+<div class=mu style="margin-top:8px">{{groups|length}} products / {{cat.variant_count or 0}} plans. List fetched: {{cat.ts|dt}} (refreshes by itself every 5 minutes) &middot; Edit single prices later in <a href="/admin/products">Products</a>.</div>
+{% if n_new %}<div style="margin-top:8px;font-weight:700;color:#f59e0b">""" + "★" + """ {{n_new}} NEW hack(s) - shown at the top.</div>{% endif %}</div>
+{% for g in groups %}<div class=card{% if g.new %} style="border:1px solid #f59e0b"{% endif %}><div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap">
+<h3 style="margin:0">{{g.name}}{% if g.new %} <span class=pill style="background:#ef4444;color:#fff">NEW</span>{% elif g.new_plans %} <span class=pill style="background:#f59e0b;color:#1a1300">{{g.new_plans}} NEW plan{{'s' if g.new_plans>1}}</span>{% endif %}</h3>
+<span><span class="pill c">{{g.plans|length}} plans</span>{% if g.added %} <span class="pill a">{{g.added}} imported</span>{% endif %}</span></div>
+<div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin-top:10px">
+<button class=g name=scope value="g:{{g.id}}">{{ic('plus')}} Import whole product</button>
+<label class=mu style="display:flex;align-items:center;gap:6px"><input type=checkbox name=gid value="{{g.id}}" class=ga style="width:auto"> select product</label></div>
+<details style="margin-top:8px"{% if g.new or g.new_plans %} open{% endif %}><summary class=mu style="cursor:pointer">Show plans ({{g.plans|length}})</summary>
 <div class=tw><table><tr><th></th><th>Plan</th><th>ID</th><th>Cost</th><th>Reseller</th><th>User</th><th>Status</th></tr>
-{% for p in g.plans %}<tr><td><input type=checkbox name=pid value="{{p.pid}}" class=pc style="width:auto"></td><td>{{p.name}}{% if p.bala %} <span class="pill p">Bala Mod{% if p.mode %} {{p.mode}}{% endif %}</span>{% endif %}</td><td>{{p.pid}}</td>
+{% for p in g.plans %}<tr><td><input type=checkbox name=pid value="{{p.pid}}" class=pc style="width:auto"></td><td>{{p.name}}{% if p.new %} <span class=pill style="background:#ef4444;color:#fff">NEW</span>{% endif %}{% if p.bala %} <span class="pill p">Bala Mod{% if p.mode %} {{p.mode}}{% endif %}</span>{% endif %}</td><td>{{p.pid}}</td>
 <td>{{p.cost|cur}}</td><td class=rp data-c="{{p.cost}}">-</td><td class=up data-c="{{p.cost}}">-</td>
-<td>{% if p.mine %}<span class="pill a">Imported</span> <span class=mu>R {{p.mine.price|cur}} / U {{p.mine.user_price|cur}}</span>{% else %}<span class="pill p">New</span>{% endif %}{% if not p.avail %} <span class="pill e">Out</span>{% endif %}</td></tr>{% else %}<tr><td colspan=7 class=mu>No plans</td></tr>{% endfor %}</table></div></div>
+<td>{% if p.mine %}<span class="pill a">Imported</span> <span class=mu>R {{p.mine.price|cur}} / U {{p.mine.user_price|cur}}</span>{% else %}<span class="pill p">Not added</span>{% endif %}{% if not p.avail %} <span class="pill e">Out</span>{% endif %}</td></tr>{% else %}<tr><td colspan=7 class=mu>No plans</td></tr>{% endfor %}</table></div></details></div>
 {% else %}<div class=card>The product list is empty. Press Refresh, or check the raw answer on the Connection tab.
 {% if cat.raw_preview %}<details style="margin-top:10px"><summary class=mu style="cursor:pointer">Raw products.php response (diagnostic)</summary><pre style="white-space:pre-wrap;word-break:break-all;font-size:12px">{{cat.raw_preview}}</pre></details>{% endif %}</div>{% endfor %}
 </form>
@@ -98,6 +115,7 @@ T["admin_auto_price.html"] = """{% extends 'abase.html' %}{% block c %}<h2>{{ic(
 <div class=card><h3>Provider price goes UP &rarr; your price goes up automatically</h3>
 <p class=mu>Every <b>{{cf.mins}}</b> minutes the panel checks Tahir API and VIP Seller Hub. If a provider raises the price of a plan you imported,
 your selling price is raised so it is never below <b>new provider price + the % below</b>. Prices are only raised, never lowered. Reseller and User prices both update.</p>
+<p class=mu>VIP Seller Hub has its own ON/OFF and % on <a href="/admin/vsh/products">VIP Seller Hub &rarr; All Products</a> (until you save them there, the values below are used).</p>
 <form method=post><input type=hidden name=action value=save>
 <label style="display:flex;gap:8px;align-items:center;margin:10px 0"><input type=checkbox name=on value=1 {{'checked' if cf.on}}> Auto price is ON</label>
 <p class=mu>Extra % for RESELLER price</p><input name=pr type=number step=any min=0 value="{{cf.pr|money}}" style="width:120px">
@@ -317,5 +335,54 @@ T["admin_reseller.html"] = T["admin_reseller.html"].replace(_k, _AL + _k, 1)
 _old = """<button class=g name=scope value=sel>{{ic('plus')}} Import selected</button>"""
 assert _old in T["admin_mapi_products.html"]
 T["admin_mapi_products.html"] = T["admin_mapi_products.html"].replace(_old, """<button class=g name=scope value=new>{{ic('plus')}} Import NEW only</button>""" + _old, 1)
+
+# ---- v18.8: Tahir API list - NEW hacks on top with a NEW badge
+_m = T["admin_mapi_products.html"]
+for _a, _b in (
+    ("<h3>{{g.name}}</h3>", "<h3>{{g.name}}{% if g.new %} <span class=pill style=\"background:#ef4444;color:#fff\">NEW</span>{% elif g.new_plans %} <span class=pill style=\"background:#f59e0b;color:#1a1300\">{{g.new_plans}} NEW plan{{'s' if g.new_plans>1}}</span>{% endif %}</h3>"),
+    ("{% for g in groups %}<div class=card>", "{% for g in groups %}<div class=card{% if g.new %} style=\"border:1px solid #f59e0b\"{% endif %}>"),
+    ("<td>{{p.name}}</td>", "<td>{{p.name}}{% if p.new %} <span class=pill style=\"background:#ef4444;color:#fff\">NEW</span>{% endif %}</td>"),
+    ('{% else %}<span class="pill p">New</span>{% endif %}', '{% else %}<span class="pill p">Not added</span>{% endif %}'),
+    ("Edit single prices later in <a href=\"/admin/products\">Products</a>.</div></div>",
+     "Edit single prices later in <a href=\"/admin/products\">Products</a>.</div>{% if n_new %}<div style=\"margin-top:8px;font-weight:700;color:#f59e0b\">\u2605 {{n_new}} NEW hack(s) - shown at the top.</div>{% endif %}</div>"),
+):
+    assert _a in _m, _a
+    _m = _m.replace(_a, _b, 1)
+T["admin_mapi_products.html"] = _m
+
+# ---- v18.8: Products page - change many prices, then press ONE "Save all" button
+_m = T["admin_products.html"]
+_a = '<tr><form method=post><input type=hidden name=action value=edit_plan><input type=hidden name=plan_id value="{{pl.id}}">'
+assert _a in _m
+_m = _m.replace(_a, '<tr class=plrow data-id="{{pl.id}}"><form method=post><input type=hidden name=action value=edit_plan><input type=hidden name=plan_id value="{{pl.id}}">', 1)
+_a = "{% if prods %}<div class=card><h3>{{ic('box',20)}} Arrange &amp; rename products</h3>"
+assert _a in _m
+_m = _m.replace(_a, """{% if prods %}<div class=card><h3>{{ic('wallet',20)}} Change many prices at once</h3><p class=mu>Change the prices (or time / key source) of as many plans as you like below, then press <b>Save all changes</b> one time. Changed rows turn yellow. The single Save buttons still work.</p></div>{% endif %}""" + _a, 1)
+_m = _m.replace("{% endfor %}{% endblock %}", """{% endfor %}
+<form method=post id=bulkf><input type=hidden name=action value=bulk_plans><input type=hidden name=data id=bulkd></form>
+<div id=bulkbar style="display:none;position:fixed;left:50%;bottom:calc(14px + env(safe-area-inset-bottom,0px));transform:translateX(-50%);z-index:9999;gap:8px;align-items:center;padding:10px 14px;border-radius:14px;background:#111827f0;border:1px solid #f59e0b;box-shadow:0 8px 30px #0009;color:#fff;font-weight:700;max-width:94vw;flex-wrap:wrap">
+<span id=bulkn></span><button type=button class=g id=bulksave>Save all changes</button><button type=button class=o id=bulkundo>Undo</button></div>
+<script>
+(function(){
+var bar=document.getElementById('bulkbar'),cnt=document.getElementById('bulkn');if(!bar)return;
+function fields(tr){return tr.querySelectorAll('input[name=days],select[name=unit],input[name=price],input[name=user_price],select[name=mode]')}
+function changed(tr){var c=false;fields(tr).forEach(function(e){if(e.tagName==='SELECT'){for(var i=0;i<e.options.length;i++){if(e.options[i].selected!==e.options[i].defaultSelected&&e.options[i].selected)c=true}}else if(e.value!==e.defaultValue)c=true});return c}
+function rows(){return Array.prototype.filter.call(document.querySelectorAll('tr.plrow'),changed)}
+function upd(){var r=rows();document.querySelectorAll('tr.plrow').forEach(function(tr){var c=changed(tr);tr.style.background=c?'rgba(245,158,11,.18)':'';tr.dataset.ch=c?'1':''});
+ cnt.textContent=r.length+' plan(s) changed';bar.style.display=r.length?'flex':'none'}
+document.querySelectorAll('tr.plrow').forEach(function(tr){fields(tr).forEach(function(e){e.addEventListener('input',upd);e.addEventListener('change',upd)})});
+function val(tr,n){var e=tr.querySelector('[name='+n+']');return e?e.value:''}
+document.getElementById('bulksave').onclick=function(){var r=rows();if(!r.length)return;
+ document.getElementById('bulkd').value=JSON.stringify(r.map(function(tr){return{id:tr.dataset.id,days:val(tr,'days'),unit:val(tr,'unit'),price:val(tr,'price'),user_price:val(tr,'user_price'),mode:val(tr,'mode')}}));
+ bar.style.display='none';var f=document.getElementById('bulkf');if(f.requestSubmit)f.requestSubmit();else f.submit()};
+document.getElementById('bulkundo').onclick=function(){document.querySelectorAll('tr.plrow').forEach(function(tr){fields(tr).forEach(function(e){if(e.tagName==='SELECT'){for(var i=0;i<e.options.length;i++)e.options[i].selected=e.options[i].defaultSelected}else e.value=e.defaultValue})});upd()};
+if(!window.__bulkRow){window.__bulkRow=1;document.addEventListener('click',function(e){var bt=e.target.closest&&e.target.closest('tr.plrow button.g');
+ if(!bt||bt.closest('form'))return;var sv=document.getElementById('bulksave');if(!sv)return;e.preventDefault();e.stopPropagation();
+ if(!document.querySelector('tr.plrow[data-ch="1"]')){if(window.rgToast)rgToast('Nothing changed','ok');return}sv.click()},true)}
+window.addEventListener('beforeunload',function(e){if(bar.isConnected&&rows().length){e.preventDefault();e.returnValue=''}});
+})();
+</script>{% endblock %}""")
+assert "bulkf" in _m
+T["admin_products.html"] = _m
 
 TEMPLATES = T

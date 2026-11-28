@@ -598,6 +598,7 @@ def load_catalog(refresh=False):
         groups[gname]["plans"].append(dict(plan_id=pid, name=display_name, days=days, hours=hours, price=cost, available=True))
     obj = dict(ts=int(time.time()), products=[groups[n] for n in order])
     set_setting("tahir_catalog", json.dumps(obj))
+    api_mark_seen("tahir", obj)
     return obj
 
 
@@ -757,14 +758,19 @@ def vsh_load_catalog(refresh=False):
             pass
     raw = vsh_call("products.php")
     rate = vsh_rate()
-    groups = []
+    groups, by_name = [], {}      # v18.8: one card per PRODUCT (hack) - plans of the same product are merged together
     for n, p in enumerate(_vsh_product_list(raw), 1):
         if not isinstance(p, dict):
             continue
-        gname = str(p.get("name") or p.get("title") or p.get("product_name") or
-                    p.get("product") or "Product %s" % (p.get("id") or n)).strip()
+        variants = _vsh_variants(p)
+        flat = len(variants) == 1 and variants[0] is p          # the API sent every plan as its own row
+        if flat:
+            gname = _vsh_flat_product_name(p) or "Product %s" % (p.get("product_id") or p.get("id") or n)
+        else:
+            gname = str(p.get("name") or p.get("title") or p.get("product_name") or
+                        p.get("product") or "Product %s" % (p.get("id") or n)).strip()
         plans = []
-        for v in _vsh_variants(p):
+        for v in variants:
             if not isinstance(v, dict):
                 continue
             raw_id = v.get("variant_id", v.get("plan_id", v.get("id")))
@@ -777,8 +783,12 @@ def vsh_load_catalog(refresh=False):
                                     "reseller_price", "selling_price", "base_price", "price_usd", "usd_price", "cost_usd"))
             if price is None:
                 price = _first_num(p, ("price", "cost", "rate", "amount")) or 0.0
-            raw_duration = (v.get("name") or v.get("title") or v.get("duration") or
-                            v.get("label") or v.get("validity") or ("Variant %s" % vid))
+            if flat:
+                raw_duration = (v.get("variant_name") or v.get("duration") or v.get("validity") or v.get("label") or
+                                v.get("plan_name") or v.get("name") or v.get("title") or ("Variant %s" % vid))
+            else:
+                raw_duration = (v.get("name") or v.get("title") or v.get("duration") or
+                                v.get("label") or v.get("validity") or ("Variant %s" % vid))
             vdays, vhours, vname = duration_parts(raw_duration, v)
             bala = bool(v.get("is_balamod", v.get("balamod", False)))
             mode = str(v.get("api_version_mode") or v.get("mode") or "") if bala else ""
@@ -787,13 +797,98 @@ def vsh_load_catalog(refresh=False):
             plans.append(dict(plan_id=vid, name=vname, days=vdays, hours=vhours, price=round(price * rate, 2),
                               api_price=price, available=avail, balamod=bala, mode=mode))
         if plans:
-            groups.append(dict(product_id=str(p.get("product_id") or p.get("id") or n),
-                               name=gname, plans=plans))
+            key = gname.lower()
+            if key in by_name:                              # same hack again -> add its plans to the same card
+                have = {x["plan_id"] for x in by_name[key]["plans"]}
+                by_name[key]["plans"].extend(x for x in plans if x["plan_id"] not in have)
+            else:
+                g = dict(product_id="g%d" % (len(groups) + 1), name=gname, plans=plans)
+                by_name[key] = g
+                groups.append(g)
     obj = dict(ts=int(time.time()), products=groups, product_count=len(groups),
                variant_count=sum(len(x["plans"]) for x in groups),
                raw_preview=(json.dumps(raw, ensure_ascii=False)[:3500] if not groups else ""))
     set_setting("vsh_catalog", json.dumps(obj))
+    api_mark_seen("vsh", obj)
     return obj
+
+
+_DUR_TAIL = re.compile(r"[\s\-\|:/,(\[]*(\d+\s*(hours?|hrs?|h|days?|d|weeks?|w|months?|mo|years?|yrs?|y)\b|life\s*time|lifetime)[)\]\s]*$", re.I)
+
+
+def _vsh_flat_product_name(p):
+    """Product (hack) name of a plan row that was sent on its own."""
+    for k in ("product_name", "product_title", "game_name", "group", "category"):
+        v = p.get(k)
+        if isinstance(v, str) and v.strip():
+            return v.strip()
+    v = p.get("product")
+    if isinstance(v, dict):
+        v = v.get("name") or v.get("title")
+    if isinstance(v, str) and v.strip():
+        return v.strip()
+    nm = str(p.get("name") or p.get("title") or "").strip()
+    cut = _DUR_TAIL.sub("", nm).strip(" -|:/,")          # "XYZ Hack - 7 Days" -> "XYZ Hack"
+    return cut or nm
+
+
+# ---- v18.8: NEW hacks on top. The first time a product / plan is seen from an API is remembered.
+NEW_SECS = 3 * 86400          # a product / plan is shown as NEW for 3 days after it first appears
+
+
+def api_seen(src):
+    try:
+        d = json.loads(get_setting("%s_seen" % src) or "{}")
+        return d if isinstance(d, dict) else {}
+    except (ValueError, TypeError):
+        return {}
+
+
+def api_mark_seen(src, cat):
+    """Remember when every product / plan of a freshly loaded catalog was seen for the first time."""
+    try:
+        prods = (cat or {}).get("products") or []
+        if not prods:
+            return
+        d = api_seen(src)
+        first = not d.get("init")                       # very first list: nothing is "new"
+        ps, vs = d.setdefault("p", {}), d.setdefault("v", {})
+        now, changed = int(time.time()), first
+        for p in prods:
+            k = (p.get("name") or "").strip().lower()
+            if k and k not in ps:
+                ps[k] = 0 if first else now
+                changed = True
+            for pl in p.get("plans") or []:
+                v = str(pl.get("plan_id"))
+                if v not in vs:
+                    vs[v] = 0 if first else now
+                    changed = True
+        if changed:
+            d["init"] = 1
+            set_setting("%s_seen" % src, json.dumps(d))
+    except Exception as e:
+        print("[seen] %s" % e)
+
+
+def api_new_sort(src, groups):
+    """Mark NEW products / plans and put them at the very top (newest first)."""
+    d, now = api_seen(src), time.time()
+    ps, vs = d.get("p", {}), d.get("v", {})
+    for g in groups:
+        t = int(ps.get(g["name"].strip().lower()) or 0)
+        g["new"] = bool(t and now - t < NEW_SECS)
+        g["new_ts"] = t
+        newest = 0
+        for pl in g["plans"]:
+            pt = int(vs.get(str(pl["pid"])) or 0)
+            pl["new"] = bool(pt and now - pt < NEW_SECS)
+            if pl["new"]:
+                newest = max(newest, pt)
+        g["new_plans"] = sum(1 for pl in g["plans"] if pl["new"])
+        g["sort_ts"] = t if g["new"] else newest
+    groups.sort(key=lambda g: (0 if g["new"] else 1 if g["new_plans"] else 2, -g["sort_ts"]))
+    return groups
 
 
 def is_hour_plan(dur):
@@ -3101,6 +3196,42 @@ def admin_products():
                 uprice = num(request.form.get("user_price")) or auto_user_price(price)
                 q("UPDATE plans SET name=?, days=?, hours=?, price=?, user_price=?, mode=? WHERE id=?",
                   (name, days, hours, price, uprice, mode, plid), commit=True)
+        elif a == "bulk_plans":                 # v18.8: every changed plan saved with ONE button
+            try:
+                rows_ = json.loads(request.form.get("data") or "[]")
+            except ValueError:
+                rows_ = []
+            n_ok, n_bad = 0, 0
+            for it in rows_ if isinstance(rows_, list) else []:
+                try:
+                    plid = int(it.get("id"))
+                    n = max(int(num(it.get("days"), 1)), 1)
+                    hours = n if it.get("unit") == "hours" else 0
+                    days = max(-(-n // 24), 1) if hours else n
+                    old = q("SELECT days,hours,name,prov_pid,prov_src,mode FROM plans WHERE id=?", (plid,), one=True)
+                    if not old:
+                        continue
+                    mode = it.get("mode") or old["mode"] or "stock"
+                    if mode not in ("stock", "api", "random", "provider"):
+                        mode = old["mode"] or "stock"
+                    if mode == "provider" and (not old["prov_pid"] or old["prov_src"] not in ("tahir", "vsh")):
+                        n_bad += 1
+                        continue
+                    same = old["days"] == days and (old["hours"] or 0) == hours
+                    name = old["name"] if same else plan_label(days, hours)
+                    price = num(it.get("price"))
+                    uprice = num(it.get("user_price")) or auto_user_price(price)
+                    q("UPDATE plans SET name=?, days=?, hours=?, price=?, user_price=?, mode=? WHERE id=?",
+                      (name, days, hours, price, uprice, mode, plid), commit=True)
+                    n_ok += 1
+                except (TypeError, ValueError, AttributeError):
+                    n_bad += 1
+            if n_ok:
+                flash("Saved %d plan(s) at once." % n_ok, "ok")
+            if n_bad:
+                flash("%d plan(s) could not be saved (check the values)." % n_bad, "err")
+            if not n_ok and not n_bad:
+                flash("Nothing changed.", "ok")
         elif a == "del_plan":
             q("DELETE FROM plans WHERE id=?", (int(request.form["plan_id"]),), commit=True)
         elif a == "product_icon":
@@ -4040,7 +4171,9 @@ def admin_main_api_products():
             plans.append(dict(pid=pid, name=pl.get("name") or "", cost=float(pl.get("price") or 0),
                               avail=pl.get("available", True), mine=m))
         groups.append(dict(id=p.get("product_id"), name=(p.get("name") or "Product").strip(), plans=plans))
-    return render_template("admin_mapi_products.html", groups=groups, cat=cat, mr=mr0, mu=mu0, page="mapi")
+    api_new_sort("tahir", groups)
+    return render_template("admin_mapi_products.html", groups=groups, cat=cat, mr=mr0, mu=mu0, page="mapi",
+                           n_new=sum(1 for g in groups if g["new"]))
 
 
 # ---------------------------------------------------------------- admin: VIP SELLER HUB API (second main API)
@@ -4089,6 +4222,21 @@ def admin_vsh():
 @admin_required
 def admin_vsh_products():
     mr0, mu0 = vsh_markups()
+    if request.method == "POST" and request.form.get("action") in ("ap_save", "ap_run"):    # v18.8: VIP auto price
+        if request.form.get("action") == "ap_save":
+            set_setting("vsh_auto_price_on", "1" if request.form.get("ap_on") else "0")
+            set_setting("vsh_auto_price_pct_reseller", "%g" % max(num(request.form.get("ap_pr"), 5.0), 0.0))
+            set_setting("vsh_auto_price_pct_user", "%g" % max(num(request.form.get("ap_pu"), 5.0), 0.0))
+            flash("VIP Seller Hub auto price saved (%s)." % ("ON" if ap_conf_src("vsh")["on"] else "OFF"), "ok")
+        else:
+            st = auto_price_run(force=True, only="vsh")
+            if st is None:
+                flash("A price check is already running. Try again in a moment.", "err")
+            elif st["errors"]:
+                flash("Checked %d plan(s), %d raised. Problem: %s" % (st["checked"], st["changed"], "; ".join(st["errors"])), "err")
+            else:
+                flash("VIP Seller Hub: checked %d plan(s). Prices raised: %d." % (st["checked"], st["changed"]), "ok")
+        return redirect("/admin/vsh/products")
     if request.method == "POST":
         mr = max(num(request.form.get("mk_res"), mr0), 0.0)
         mu = max(num(request.form.get("mk_user"), mu0), 0.0)
@@ -4122,8 +4270,18 @@ def admin_vsh_products():
             return redirect("/admin/vsh/products")
         if scope == "all":
             ids = list(rows)
+        elif (scope or "").startswith("g:"):     # v18.8: import one WHOLE product (all its plans) with one button
+            gid = scope[2:]
+            ids = [str(pl["plan_id"]) for p in cat.get("products", []) if str(p.get("product_id")) == gid
+                   for pl in p.get("plans") or []]
         else:
-            ids = [str(x) for x in request.form.getlist("pid") if str(x) in rows]
+            ids = []
+            for gid in request.form.getlist("gid"):              # ticked whole products
+                for p in cat.get("products", []):
+                    if str(p.get("product_id")) == gid:
+                        ids.extend(str(pl["plan_id"]) for pl in p.get("plans") or [])
+            ids.extend(str(x) for x in request.form.getlist("pid") if str(x) in rows)
+            ids = [x for n_, x in enumerate(ids) if x in rows and x not in ids[:n_]]
         if not ids:
             flash("Nothing selected. Tick the products / plans you want to add.", "err")
             return redirect("/admin/vsh/products")
@@ -4164,7 +4322,18 @@ def admin_vsh_products():
         return redirect("/admin/vsh/products")
     cat, err = None, None
     try:
-        cat = vsh_load_catalog(refresh=bool(request.args.get("refresh")))
+        stale = True
+        try:
+            stale = time.time() - int(json.loads(get_setting("vsh_catalog")).get("ts") or 0) > 300     # v18.8: new hacks show up by themselves
+        except (ValueError, AttributeError, TypeError):
+            pass
+        fresh = bool(request.args.get("refresh")) or stale
+        cat = vsh_load_catalog(refresh=fresh)
+        if fresh and ap_conf_src("vsh")["on"]:
+            try:
+                auto_price_run(only="vsh", cats={"vsh": cat})       # provider raised a price -> raise ours now
+            except Exception as e:
+                print("[auto-price vsh] %s" % e)
     except Exception as e:
         err = str(e)
         try:
@@ -4181,8 +4350,15 @@ def admin_vsh_products():
             plans.append(dict(pid=str(pl["plan_id"]), name=pl.get("name") or "", cost=float(pl.get("price") or 0),
                               avail=pl.get("available", True), bala=pl.get("balamod"), mode=pl.get("mode") or "",
                               mine=mine.get(str(pl["plan_id"]))))
-        groups.append(dict(id=p.get("product_id"), name=(p.get("name") or "Product").strip(), plans=plans))
-    return render_template("admin_vsh_products.html", groups=groups, cat=cat, mr=mr0, mu=mu0, page="vsh")
+        groups.append(dict(id=p.get("product_id"), name=(p.get("name") or "Product").strip(), plans=plans,
+                           added=sum(1 for x in plans if x["mine"])))
+    api_new_sort("vsh", groups)
+    try:
+        ap_st = json.loads(get_setting("auto_price_status_vsh", "") or "null")
+    except ValueError:
+        ap_st = None
+    return render_template("admin_vsh_products.html", groups=groups, cat=cat, mr=mr0, mu=mu0, page="vsh",
+                           ap=ap_conf_src("vsh"), ap_st=ap_st, n_new=sum(1 for g in groups if g["new"]))
 
 
 # ---------------------------------------------------------------- logo + look (admin)
@@ -4927,16 +5103,29 @@ def ap_conf():
                 mins=min(max(int(num(get_setting("auto_price_mins", "30"), 30)), 5), 1440))
 
 
-def _ap_costs(src):
+def ap_conf_src(src):
+    """v18.8: settings for one API. VIP Seller Hub has its own switch + % (set on its All Products page);
+    until they are saved there it uses the same values as the Auto Price page."""
+    cf = ap_conf()
+    if src == "vsh":
+        g = cf
+        cf = dict(cf)
+        cf["on"] = get_setting("vsh_auto_price_on", "1" if g["on"] else "0") != "0"
+        cf["pr"] = max(num(get_setting("vsh_auto_price_pct_reseller", "%g" % g["pr"]), g["pr"]), 0.0)
+        cf["pu"] = max(num(get_setting("vsh_auto_price_pct_user", "%g" % g["pu"]), g["pu"]), 0.0)
+    return cf
+
+
+def _ap_costs(src, cat=None):
     """{provider plan id (str): fresh cost in INR} from a FRESH catalog, or None if the API is not set up."""
     if src == "tahir":
         if not (get_setting("tahir_token") or "").strip():
             return None
-        cat = load_catalog(refresh=True)
+        cat = cat or load_catalog(refresh=True)
         return {str(pid): float(pl.get("price") or 0) for pid, (_p, pl) in catalog_plans(cat).items()}
     if not vsh_token():
         return None
-    cat = vsh_load_catalog(refresh=True)
+    cat = cat or vsh_load_catalog(refresh=True)
     out = {}
     for p in cat.get("products", []):
         for pl in p.get("plans") or []:
@@ -4944,20 +5133,24 @@ def _ap_costs(src):
     return out
 
 
-def auto_price_run(force=False):
-    """One check of both APIs. Returns the status dict (also saved for the admin page)."""
+def auto_price_run(force=False, only=None, cats=None):
+    """One check of both APIs (or only one: only="tahir" / "vsh"). cats = {src: catalog already loaded}
+    so a page refresh does not call the API twice. Returns the status dict (also saved for the admin page)."""
     if not _ap_lock.acquire(blocking=False):
         return None
     try:
-        cf = ap_conf()
-        if not cf["on"] and not force:
-            return None
+        cats = cats or {}
         changes, errors, checked = [], [], 0
+        ran = False
         for src, label in (("tahir", "Tahir API"), ("vsh", "VIP Seller Hub")):
-            if not api_enabled(src):
+            if only and src != only:
                 continue
+            cf = ap_conf_src(src)
+            if (not cf["on"] and not force) or not api_enabled(src):
+                continue
+            ran = True
             try:
-                costs = _ap_costs(src)
+                costs = _ap_costs(src, cats.get(src))
             except Exception as e:
                 errors.append("%s: %s" % (label, str(e)[:120]))
                 continue
@@ -4983,8 +5176,12 @@ def auto_price_run(force=False):
                 q("UPDATE custom_prices SET price=? WHERE plan_id=? AND price<?", (new_rp, pl["id"], new_rp), commit=True)
                 changes.append(dict(src=label, product=pl["pname"], plan=pl["name"], old_cost=old, new_cost=new,
                                     old_rp=cur_rp, new_rp=new_rp, old_up=cur_up, new_up=new_up))
+        if not ran and not force:
+            return None
         st = dict(ts=int(time.time()), checked=checked, changed=len(changes), errors=errors, forced=bool(force))
-        set_setting("auto_price_status", json.dumps(st))
+        set_setting("auto_price_status" if not only else "auto_price_status_%s" % only, json.dumps(st))
+        if not only:
+            set_setting("auto_price_status_vsh", json.dumps(st))
         if changes:
             try:
                 old_log = json.loads(get_setting("auto_price_log", "[]") or "[]")

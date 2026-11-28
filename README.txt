@@ -1,3 +1,9 @@
+---- v18.8 ----
+VIP SELLER HUB > All Products: one card per HACK (all its plans together). "Import whole product" adds every plan of that hack with one press; tick "select product" on several cards + "Import selected" to add many hacks at once. The list refreshes by itself every 5 minutes.
+VIP SELLER HUB AUTO PRICE: own ON/OFF + % on the VIP Seller Hub All Products page, "Check VIP prices now" button. When VIP Seller Hub raises a price, your reseller + user price goes up automatically (checked every few minutes and every time the list refreshes). Prices are only raised, never lowered.
+NEW HACKS ON TOP (Tahir API + VIP Seller Hub): a hack that appears in the API is shown at the very top with a red NEW badge for 3 days; a new plan inside an old hack shows "NEW plan". The old per-plan "New" label is now "Not added".
+PRODUCTS PAGE: change the prices (time / key source) of as many plans as you want - changed rows turn yellow - then press "Save all changes" once at the bottom. The single Save buttons also save every changed row.
+
 ---- v18.7 ----
 Admin panel speed: removed the always-moving blurred background blobs, the blur on every card, and off-screen cards are no longer painted. (Phone test: scrolling the Products page 31 -> 60 fps.)
 
