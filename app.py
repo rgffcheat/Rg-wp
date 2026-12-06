@@ -1160,6 +1160,7 @@ def buy(rid, plan_id, via="panel"):
         notify_purchase(r, pl, price, bal, key, via)
     except Exception:
         pass
+    fb_post_async(r, pl, key)           # v18.9: masked post to the customer feedback channel
     return dict(key=key, price=price, expires=exp, balance=bal, product=pl["pname"], plan=pl["name"])
 
 
@@ -1918,6 +1919,146 @@ def low_limit(r):
         return 50 if r["low_bal"] is None else float(r["low_bal"])
     except (KeyError, IndexError, TypeError, ValueError):
         return 50
+
+
+# ---- v18.9: CUSTOMER FEEDBACK CHANNEL (every delivered purchase is posted, masked, to your channel)
+FB_DEFAULT_TEXT = ("\U0001F5FF <b>NEW PURCHASE DELIVERED</b>\n"
+                   "\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\n\n"
+                   "<b>Buyer:</b> {buyer}\n<b>User ID:</b> {uid}\n\n"
+                   "\U0001F6D2 <b>Product:</b> {product}\n<b>Plan:</b> {plan}\n<b>Quantity:</b> {qty}\n\n"
+                   "<b>Key:</b> <code>{key}</code>\n\u2705 <b>Status:</b> Delivered Successfully\n\n"
+                   "\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501")
+_FB_TAGS = ("b", "i", "u", "s", "code", "pre", "blockquote")
+_FB_TOK = re.compile("([\u2190-\u2BFF\u2600-\u27BF\U0001F000-\U0001FAFF\uFE0F\u200D]{1,8})?\\{(\\d{6,25})\\}")
+
+
+def fb_mask_edge(s, front=1, back=1):
+    """first letter + one * for every hidden letter + last letter (real value, only the middle is hidden)"""
+    s = str(s or "").strip()
+    if len(s) <= front + back:
+        return s
+    return s[:front] + "*" * (len(s) - front - back) + s[-back:]
+
+
+def fb_mask_name(name):
+    name = str(name or "").strip()
+    pure = "".join(ch for ch in name if ch.isalnum())
+    return fb_mask_edge(pure if pure else name)
+
+
+def fb_chat_id(v):
+    """channel link / @name / chat id -> what Telegram accepts (None = not usable)"""
+    v = (v or "").strip()
+    if not v:
+        return None
+    if v.lstrip("-").isdigit():
+        return v
+    m = re.match(r"^(?:https?://)?(?:t|telegram)\.me/c/(\d+)", v, re.I)
+    if m:
+        return "-100" + m.group(1)
+    m = re.match(r"^(?:https?://)?(?:t|telegram)\.me/([A-Za-z0-9_]{4,})/?(?:\?.*)?$", v, re.I)
+    if m and m.group(1).lower() not in ("joinchat", "c", "addlist"):
+        return "@" + m.group(1)
+    if re.match(r"^@[A-Za-z0-9_]{4,}$", v):
+        return v
+    return None
+
+
+def fb_plan_text(pl):
+    try:
+        h = int(pl["hours"] or 0)
+    except (KeyError, IndexError, TypeError, ValueError):
+        h = 0
+    if h > 0:
+        return "%d HOURS" % h
+    try:
+        return "%d DAYS" % max(int(pl["days"]), 1)
+    except (KeyError, IndexError, TypeError, ValueError):
+        return str(pl["name"])
+
+
+def fb_render(buyer, uid, product, plan, key, plain=False):
+    """template from Admin > Feedback -> Telegram HTML (premium emoji, masked values)"""
+    tpl = get_setting("fb_text", "") or FB_DEFAULT_TEXT
+    t = _html.escape(tpl, quote=False)
+    for tg in _FB_TAGS:                                    # admin may use <b> <i> <u> <s> <code> <pre> <blockquote>
+        t = t.replace("&lt;%s&gt;" % tg, "<%s>" % tg).replace("&lt;/%s&gt;" % tg, "</%s>" % tg)
+    t = _FB_TOK.sub(lambda m: (m.group(1) or "\u2B50") if plain else
+                    '<tg-emoji emoji-id="%s">%s</tg-emoji>' % (m.group(2), m.group(1) or "\u2B50"), t)
+    if not plain:
+        try:
+            t = bot.premium(t)                             # normal emoji -> premium (Admin > Telegram picker)
+        except Exception:
+            pass
+    vals = {"buyer": esc(fb_mask_name(buyer)), "uid": esc(fb_mask_edge(uid)), "product": esc(product),
+            "plan": esc(plan), "qty": "1", "key": esc(fb_mask_edge(key))}
+    return re.sub(r"\{(buyer|uid|product|plan|qty|key)\}", lambda m: vals[m.group(1)], t)
+
+
+def fb_markup():
+    un = (get_setting("fb_bot", "") or "").strip()
+    if not un:
+        try:
+            un = (bot.me_cached() or {}).get("username", "")
+        except Exception:
+            un = ""
+    un = re.sub(r"^(?:https?://)?(?:t|telegram)\.me/", "", un, flags=re.I).lstrip("@").split("?")[0].strip("/")
+    if not un:
+        return None
+    b = {"text": get_setting("fb_btn", "") or "Buy Your Keys", "url": "https://t.me/" + un}
+    eid = (get_setting("fb_btn_emoji", "") or "").strip()
+    if eid.isdigit():
+        b["icon_custom_emoji_id"] = eid
+    return {"inline_keyboard": [[b]]}
+
+
+def fb_send(buyer, uid, product, plan, key, test=False):
+    """post to the feedback channel (waits for Telegram). -> (ok, message). Never raises."""
+    try:
+        if not test and get_setting("fb_on", "0") != "1":
+            return False, "Feedback channel is OFF"
+        chat = fb_chat_id(get_setting("fb_chat", ""))
+        if not chat:
+            msg = "Channel link is missing or not valid (use https://t.me/yourchannel, @yourchannel or the chat ID -100...)"
+            set_setting("fb_last", msg)
+            return False, msg
+        text = fb_render(buyer, uid, product, plan, key)
+        kb = fb_markup()
+        base = dict(chat_id=chat, parse_mode="HTML", disable_web_page_preview=True)
+        tries = [dict(text=text, reply_markup=kb) if kb else dict(text=text)]
+        if kb:
+            kb2 = {"inline_keyboard": [[{k: v for k, v in b.items() if k != "icon_custom_emoji_id"} for b in kb["inline_keyboard"][0]]]}
+            tries.append(dict(text=text, reply_markup=kb2))
+        tries.append(dict(text=fb_render(buyer, uid, product, plan, key, plain=True), **({"reply_markup": kb2} if kb else {})))
+        err = ""
+        for extra in tries:
+            try:
+                bot.api("sendMessage", _timeout=10, **base, **extra)
+                msg = "Posted OK " + fmt(time.time())
+                set_setting("fb_last", msg)
+                return True, msg
+            except Exception as e:
+                err = str(e)[:150]
+        low = err.lower()
+        msg = "FAILED: " + err + (" -> add the bot as ADMIN of the channel (permission: Post messages)"
+                                  if any(w in low for w in ("chat not found", "forbidden", "rights", "not enough")) else "")
+        set_setting("fb_last", msg)
+        return False, msg
+    except Exception as e:
+        return False, "error: " + str(e)[:150]
+
+
+def fb_post_async(r, pl, key):
+    """called after every delivered purchase - background thread, never blocks, never raises"""
+    try:
+        if get_setting("fb_on", "0") != "1":
+            return
+        who = r["username"]
+        uid = (r["tg_chat"] or "").strip() or str(r["id"])
+        threading.Thread(target=fb_send, args=(who, uid, pl["pname"], fb_plan_text(pl), key),
+                         daemon=True, name="fb-post").start()
+    except Exception:
+        pass
 
 
 def notify_purchase(r, pl, price, bal, key, via):
@@ -5384,7 +5525,54 @@ _t = TEMPLATES.get("abase.html", "")
 if "v18.7 speed" not in _t and "</style>" in _t:
     TEMPLATES["abase.html"] = _t.replace("</style>", _ADMIN_FAST_CSS + "</style>", 1)
 
+TEMPLATES["admin_feedback.html"] = r"""{% extends 'abase.html' %}{% block c %}<h2>{{ic('send',24)}} Customer Feedback Channel</h2>
+<div class=card><p class=mu>Every delivered purchase (panel or API) is posted to your channel. Buyer name, user ID and key are <b>hidden</b> (AB******YZ). Panel / API is never shown. Add your Telegram bot (Admin &gt; Telegram) as <b>admin</b> of the channel first.</p>
+<form method=post><input type=hidden name=action value=save>
+<p class=mu>Post purchases to the channel</p><select name=fb_on style="width:100%"><option value="1" {{ 'selected' if v.fb_on=='1' }}>ON</option><option value="0" {{ 'selected' if v.fb_on!='1' }}>OFF</option></select>
+<p class=mu>Channel link or chat ID (https://t.me/yourchannel, @yourchannel or -100...)</p><input name=fb_chat value="{{ v.fb_chat }}" placeholder="https://t.me/yourchannel" style="width:100%">
+<p class=mu>Your shop bot username for the button (people tap it and go straight to that bot)</p><input name=fb_bot value="{{ v.fb_bot }}" placeholder="@YourShopBot" style="width:100%">
+<p class=mu>Button text</p><input name=fb_btn value="{{ v.fb_btn }}" placeholder="Buy Your Keys" style="width:100%">
+<p class=mu>Button premium emoji ID (optional, digits only)</p><input name=fb_btn_emoji value="{{ v.fb_btn_emoji }}" style="width:100%">
+<p class=mu>Message text</p><textarea name=fb_text rows=12 style="width:100%">{{ v.fb_text }}</textarea>
+<p class=mu>Fill-ins: <code>{buyer}</code> <code>{uid}</code> <code>{product}</code> <code>{plan}</code> <code>{qty}</code> <code>{key}</code>. Bold etc.: <code>&lt;b&gt;text&lt;/b&gt;</code>, <code>&lt;code&gt;{key}&lt;/code&gt;</code>.<br>
+<b>Premium emoji:</b> write a normal emoji + its ID in braces, e.g. <code>&#128511;{PREMIUM_ID}</code> (digits instead of PREMIUM_ID). Emoji from Admin &gt; Telegram &gt; Premium emoji picker also turn premium by themselves.</p>
+<p class=mu>Last result: <b>{{ v.fb_last or '-' }}</b></p>
+<button class=btn>Save</button> <button class=btn name=action value=test>Save + send a test post</button></form></div>{% endblock %}"""
+_t2 = TEMPLATES.get("abase.html", "")
+_a = '<a href="/admin/telegram" class="{{\'on\' if page==\'telegram\'}}">Telegram</a>'
+if _a in _t2 and "/admin/feedback" not in _t2:
+    TEMPLATES["abase.html"] = _t2.replace(_a, _a + '<a href="/admin/feedback" class="{{\'on\' if page==\'feedback\'}}">Feedback</a>', 1)
+
+
 app.jinja_env.loader = DictLoader(TEMPLATES)
+
+
+@app.route("/admin/feedback", methods=["GET", "POST"])
+@admin_required
+def admin_feedback():
+    keys = ("fb_on", "fb_chat", "fb_bot", "fb_btn", "fb_btn_emoji", "fb_text")
+    if request.method == "POST":
+        f = request.form
+        for k in keys:
+            if k in f:
+                v = f[k].strip()
+                if k == "fb_on" and v not in ("0", "1"):
+                    continue
+                if k == "fb_btn_emoji" and v and not v.isdigit():
+                    flash("Button emoji ID must be digits only", "err")
+                    continue
+                set_setting(k, v)
+        if f.get("action") == "test":
+            ok, msg = fb_send("Sample User", "5012345679", "SAMPLE PRODUCT", "1 HOURS", "RE1234567890ABCD4X", test=True)
+            flash(("Test post sent to the channel. " if ok else "Test failed: ") + msg, "ok" if ok else "err")
+        else:
+            flash("Saved", "ok")
+        return redirect("/admin/feedback")
+    v = {k: get_setting(k, "") for k in keys + ("fb_last",)}
+    v["fb_text"] = v["fb_text"] or FB_DEFAULT_TEXT
+    v["fb_btn"] = v["fb_btn"] or "Buy Your Keys"
+    return render_template("admin_feedback.html", v=v, page="feedback")
+
 
 # ---- v10.11: BOT MAKE (resellers create their own bot from the website) -> botmake.py
 import botmake  # noqa: E402

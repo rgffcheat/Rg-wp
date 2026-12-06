@@ -1,3 +1,8 @@
+---- v18.9 ----
+Admin > Feedback (new menu): customer feedback channel. Every delivered purchase (panel or API) is posted masked
+(Buyer D****n, 5*******9, K*********7) to your channel. Channel link, shop-bot username for the button, button text,
+message text with premium emoji (emoji{ID}) are all editable. "Save + send a test post" button. Panel / API is never shown.
+
 ---- v18.8 ----
 VIP SELLER HUB > All Products: one card per HACK (all its plans together). "Import whole product" adds every plan of that hack with one press; tick "select product" on several cards + "Import selected" to add many hacks at once. The list refreshes by itself every 5 minutes.
 VIP SELLER HUB AUTO PRICE: own ON/OFF + % on the VIP Seller Hub All Products page, "Check VIP prices now" button. When VIP Seller Hub raises a price, your reseller + user price goes up automatically (checked every few minutes and every time the list refreshes). Prices are only raised, never lowered.
