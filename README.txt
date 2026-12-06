@@ -1,3 +1,5 @@
+---- v18.9c ----
+Feedback: group TOPIC support. Paste the topic link (https://t.me/GroupName/1410 or t.me/c/ID/TOPIC) or write chatid:topicid; the post goes into that topic.
 ---- v18.9b ----
 Feedback: one premium emoji ID field for each place (title, buyer, user ID, product, plan, quantity, key, status) + button.
 The channel is detected automatically when the bot is made ADMIN of it (Admin > Feedback shows "Detected channels" -> Use).

@@ -1978,13 +1978,14 @@ def fb_detected():
 
 
 def fb_target():
-    """chat to post in: what the admin typed; a private invite link cannot be used, so then the channel
+    """(chat, topic) to post in: what the admin typed; a private invite link cannot be used, so then the channel
     the bot was added to (detected automatically) is used when there is exactly one"""
-    c = fb_chat_id(get_setting("fb_chat", ""))
+    c, th = fb_dest(get_setting("fb_chat", ""))
     if c:
-        return c
+        return c, th
     det = fb_detected()
-    return det[0][0] if len(det) == 1 else None
+    return (det[0][0], None) if len(det) == 1 else (None, None)
+
 
 _FB_TAGS = ("b", "i", "u", "s", "code", "pre", "blockquote")
 _FB_TOK = re.compile("([\u2190-\u2BFF\u2600-\u27BF\U0001F000-\U0001FAFF\uFE0F\u200D]{1,8})?\\{(\\d{6,25})\\}")
@@ -2004,22 +2005,29 @@ def fb_mask_name(name):
     return fb_mask_edge(pure if pure else name)
 
 
-def fb_chat_id(v):
-    """channel link / @name / chat id -> what Telegram accepts (None = not usable)"""
+def fb_dest(v):
+    """channel / group / TOPIC link, @name, chat id, or 'chatid:topicid'  ->  (chat, topic_id or None)"""
     v = (v or "").strip()
     if not v:
-        return None
-    if v.lstrip("-").isdigit():
-        return v
-    m = re.match(r"^(?:https?://)?(?:t|telegram)\.me/c/(\d+)", v, re.I)
+        return None, None
+    m = re.match(r"^(-?\d+):(\d+)$", v)
     if m:
-        return "-100" + m.group(1)
-    m = re.match(r"^(?:https?://)?(?:t|telegram)\.me/([A-Za-z0-9_]{4,})/?(?:\?.*)?$", v, re.I)
+        return m.group(1), m.group(2)
+    if v.lstrip("-").isdigit():
+        return v, None
+    m = re.match(r"^(?:https?://)?(?:t|telegram)\.me/c/(\d+)(?:/(\d+))?", v, re.I)
+    if m:
+        return "-100" + m.group(1), m.group(2)
+    m = re.match(r"^(?:https?://)?(?:t|telegram)\.me/([A-Za-z0-9_]{4,})(?:/(\d+))?(?:/\d+)?/?(?:\?.*)?$", v, re.I)
     if m and m.group(1).lower() not in ("joinchat", "c", "addlist"):
-        return "@" + m.group(1)
+        return "@" + m.group(1), m.group(2)
     if re.match(r"^@[A-Za-z0-9_]{4,}$", v):
-        return v
-    return None
+        return v, None
+    return None, None
+
+
+def fb_chat_id(v):
+    return fb_dest(v)[0]
 
 
 def fb_plan_text(pl):
@@ -2081,7 +2089,7 @@ def fb_send(buyer, uid, product, plan, key, test=False):
     try:
         if not test and get_setting("fb_on", "0") != "1":
             return False, "Feedback channel is OFF"
-        chat = fb_target()
+        chat, thread = fb_target()
         if not chat:
             msg = ("Channel not found. A private invite link (t.me/+...) cannot be used. Add the bot as ADMIN of the channel "
                    "(it is then detected automatically - see 'Detected channels' below), or type the chat ID -100... / a public @channel")
@@ -2097,13 +2105,19 @@ def fb_send(buyer, uid, product, plan, key, test=False):
         tries.append(dict(text=fb_render(buyer, uid, product, plan, key, plain=True), **({"reply_markup": kb2} if kb else {})))
         err = ""
         for extra in tries:
-            try:
-                bot.api("sendMessage", _timeout=10, **base, **extra)
-                msg = "Posted OK " + fmt(time.time())
-                set_setting("fb_last", msg)
-                return True, msg
-            except Exception as e:
-                err = str(e)[:150]
+            for th in ([thread, None] if thread else [None]):      # topic link that is not a topic -> post without it
+                try:
+                    p = dict(base, **extra)
+                    if th:
+                        p["message_thread_id"] = int(th)
+                    bot.api("sendMessage", _timeout=10, **p)
+                    msg = "Posted OK " + fmt(time.time()) + (" (topic %s)" % th if th else "")
+                    set_setting("fb_last", msg)
+                    return True, msg
+                except Exception as e:
+                    err = str(e)[:150]
+                    if th and "thread" not in err.lower() and "topic" not in err.lower():
+                        break
         low = err.lower()
         msg = "FAILED: " + err + (" -> add THIS bot (@%s, the bot of Admin > Telegram) as ADMIN of the channel with permission Post messages"
                                   % ((bot.me_cached() or {}).get("username", "?"))
@@ -2115,16 +2129,21 @@ def fb_send(buyer, uid, product, plan, key, test=False):
 
 
 def fb_post_async(r, pl, key):
-    """called after every delivered purchase - background thread, never blocks, never raises"""
+    """called after every delivered purchase - background thread, never blocks, never raises.
+    The outcome is always written to 'Last result' (Admin > Feedback), so a missing post can be explained."""
     try:
         if get_setting("fb_on", "0") != "1":
+            set_setting("fb_last", "Purchase at %s: NOT posted because the switch is OFF" % fmt(time.time()))
             return
         who = r["username"]
         uid = (r["tg_chat"] or "").strip() or str(r["id"])
         threading.Thread(target=fb_send, args=(who, uid, pl["pname"], fb_plan_text(pl), key),
                          daemon=True, name="fb-post").start()
-    except Exception:
-        pass
+    except Exception as e:
+        try:
+            set_setting("fb_last", "Purchase hook error: %s" % str(e)[:150])
+        except Exception:
+            pass
 
 
 def notify_purchase(r, pl, price, bal, key, via):
@@ -5593,7 +5612,7 @@ if "v18.7 speed" not in _t and "</style>" in _t:
 
 TEMPLATES["admin_feedback.html"] = r"""{% extends 'abase.html' %}{% block c %}<h2>{{ic('send',24)}} Customer Feedback Channel</h2>
 <div class=card><p class=mu>Every delivered purchase (panel or API) is posted to your channel. Buyer name, user ID and key are <b>hidden</b> (D***n). Panel / API is never shown. Add your Telegram bot (Admin &gt; Telegram) as <b>admin</b> of the channel first.</p>
-<p class=mu>Posting bot: <b>{% if me %}@{{ me }}{% else %}not connected (Admin &gt; Telegram){% endif %}</b> &mdash; this exact bot must be <b>admin</b> of the channel.</p>
+<p class=mu>Posting to: <b>{{ target or 'CHANNEL NOT FOUND - see below' }}</b><br>Posting bot: <b>{% if me %}@{{ me }}{% else %}not connected (Admin &gt; Telegram){% endif %}</b> &mdash; this exact bot must be <b>admin</b> of the channel.</p>
 {% if det %}<p class=mu>Detected channels (bot is admin there):</p>{% for cid, title in det %}<form method=post style="display:inline"><input type=hidden name=action value=use><input type=hidden name=chat value="{{ cid }}"><button class=btn>Use: {{ title }}</button></form> {% endfor %}{% else %}<p class=mu>No channel detected yet. Add the bot as admin of the channel (or post any message in the channel after that) and reload this page.</p>{% endif %}
 <form method=post><input type=hidden name=action value=save>
 <p class=mu>Post purchases to the channel</p><select name=fb_on style="width:100%"><option value="1" {{ 'selected' if v.fb_on=='1' }}>ON</option><option value="0" {{ 'selected' if v.fb_on!='1' }}>OFF</option></select>
@@ -5617,6 +5636,11 @@ if _a in _t2 and "/admin/feedback" not in _t2:
 app.jinja_env.loader = DictLoader(TEMPLATES)
 
 
+def _fb_target_text():
+    c, th = fb_target()
+    return ("%s (topic %s)" % (c, th) if th else c) if c else ""
+
+
 @app.route("/admin/feedback", methods=["GET", "POST"])
 @admin_required
 def admin_feedback():
@@ -5633,7 +5657,8 @@ def admin_feedback():
                     continue
                 set_setting(k, v)
         if f.get("action") == "use" and f.get("chat"):
-            set_setting("fb_chat", f.get("chat").strip())
+            _, th0 = fb_dest(get_setting("fb_chat", ""))
+            set_setting("fb_chat", f.get("chat").strip() + (":" + th0 if th0 else ""))
             flash("Channel selected", "ok")
             return redirect("/admin/feedback")
         if f.get("action") == "test":
@@ -5649,7 +5674,7 @@ def admin_feedback():
         me = (bot.me_cached() or {}).get("username", "")
     except Exception:
         me = ""
-    return render_template("admin_feedback.html", v=v, page="feedback", slots=FB_SLOTS, det=fb_detected(), me=me)
+    return render_template("admin_feedback.html", v=v, page="feedback", slots=FB_SLOTS, det=fb_detected(), me=me, target=_fb_target_text())
 
 
 # ---- v10.11: BOT MAKE (resellers create their own bot from the website) -> botmake.py
