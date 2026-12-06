@@ -1,3 +1,8 @@
+---- v18.9b ----
+Feedback: one premium emoji ID field for each place (title, buyer, user ID, product, plan, quantity, key, status) + button.
+The channel is detected automatically when the bot is made ADMIN of it (Admin > Feedback shows "Detected channels" -> Use).
+Private invite links (t.me/+...) cannot be used by bots - add the bot as admin instead, or type the -100... chat ID.
+
 ---- v18.9 ----
 Admin > Feedback (new menu): customer feedback channel. Every delivered purchase (panel or API) is posted masked
 (Buyer D****n, 5*******9, K*********7) to your channel. Channel link, shop-bot username for the button, button text,

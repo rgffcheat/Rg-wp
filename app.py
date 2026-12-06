@@ -1870,6 +1870,7 @@ def mask_id(tc):
 
 bot = tgbot.Bot(tg_token, tg_admin, device_decision, brand_name, claim_admin, tg_seen,
                 packs=EMOJI_PACKS, prem_on=lambda: get_setting("prem_on", "1") == "1", get_overrides=emoji_overrides, on_link=None)
+bot.on_chat = lambda chat, present=True: fb_chat_seen(chat, present)   # v18.9 feedback channel auto-detect
 
 
 def ua_label(ua):
@@ -1922,12 +1923,69 @@ def low_limit(r):
 
 
 # ---- v18.9: CUSTOMER FEEDBACK CHANNEL (every delivered purchase is posted, masked, to your channel)
-FB_DEFAULT_TEXT = ("\U0001F5FF <b>NEW PURCHASE DELIVERED</b>\n"
+FB_OLD_DEFAULT = ("\U0001F5FF <b>NEW PURCHASE DELIVERED</b>\n"
                    "\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\n\n"
                    "<b>Buyer:</b> {buyer}\n<b>User ID:</b> {uid}\n\n"
                    "\U0001F6D2 <b>Product:</b> {product}\n<b>Plan:</b> {plan}\n<b>Quantity:</b> {qty}\n\n"
                    "<b>Key:</b> <code>{key}</code>\n\u2705 <b>Status:</b> Delivered Successfully\n\n"
                    "\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501")
+
+FB_DEFAULT_TEXT = ("{e_title} <b>NEW PURCHASE DELIVERED</b>\n"
+                   "\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\n\n"
+                   "{e_buyer} <b>Buyer:</b> {buyer}\n{e_uid} <b>User ID:</b> {uid}\n\n"
+                   "{e_product} <b>Product:</b> {product}\n{e_plan} <b>Plan:</b> {plan}\n{e_qty} <b>Quantity:</b> {qty}\n\n"
+                   "{e_key} <b>Key:</b> <code>{key}</code>\n{e_status} <b>Status:</b> Delivered Successfully\n\n"
+                   "\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501")
+# one premium-emoji slot per place in the message: (slot, normal emoji shown when no premium ID is set, label)
+FB_SLOTS = [("title", "\U0001F5FF", "Title (top line)"), ("buyer", "", "Buyer"), ("uid", "", "User ID"),
+            ("product", "\U0001F6D2", "Product"), ("plan", "", "Plan"), ("qty", "", "Quantity"),
+            ("key", "", "Key"), ("status", "\u2705", "Status")]
+
+
+def fb_template():
+    t = get_setting("fb_text", "")
+    return FB_DEFAULT_TEXT if (not t.strip() or t.strip() == FB_OLD_DEFAULT.strip()) else t
+
+
+def fb_slot(name, plain=False):
+    fb = dict((a, b) for a, b, _ in FB_SLOTS).get(name, "")
+    eid = (get_setting("fb_e_" + name, "") or "").strip()
+    if plain or not eid.isdigit():
+        return fb
+    return '<tg-emoji emoji-id="%s">%s</tg-emoji>' % (eid, fb or "\u2B50")
+
+
+def fb_chat_seen(chat, present=True):
+    """called by the bot when it is added to / removed from a channel (or sees a channel post)"""
+    try:
+        d = json.loads(get_setting("fb_chats", "{}") or "{}")
+        cid = str(chat.get("id"))
+        if present:
+            d[cid] = chat.get("title") or chat.get("username") or cid
+        else:
+            d.pop(cid, None)
+        set_setting("fb_chats", json.dumps(d))
+    except Exception:
+        pass
+
+
+def fb_detected():
+    try:
+        d = json.loads(get_setting("fb_chats", "{}") or "{}")
+        return [(k, v) for k, v in d.items()] if isinstance(d, dict) else []
+    except Exception:
+        return []
+
+
+def fb_target():
+    """chat to post in: what the admin typed; a private invite link cannot be used, so then the channel
+    the bot was added to (detected automatically) is used when there is exactly one"""
+    c = fb_chat_id(get_setting("fb_chat", ""))
+    if c:
+        return c
+    det = fb_detected()
+    return det[0][0] if len(det) == 1 else None
+
 _FB_TAGS = ("b", "i", "u", "s", "code", "pre", "blockquote")
 _FB_TOK = re.compile("([\u2190-\u2BFF\u2600-\u27BF\U0001F000-\U0001FAFF\uFE0F\u200D]{1,8})?\\{(\\d{6,25})\\}")
 
@@ -1979,7 +2037,7 @@ def fb_plan_text(pl):
 
 def fb_render(buyer, uid, product, plan, key, plain=False):
     """template from Admin > Feedback -> Telegram HTML (premium emoji, masked values)"""
-    tpl = get_setting("fb_text", "") or FB_DEFAULT_TEXT
+    tpl = fb_template()
     t = _html.escape(tpl, quote=False)
     for tg in _FB_TAGS:                                    # admin may use <b> <i> <u> <s> <code> <pre> <blockquote>
         t = t.replace("&lt;%s&gt;" % tg, "<%s>" % tg).replace("&lt;/%s&gt;" % tg, "</%s>" % tg)
@@ -1992,7 +2050,13 @@ def fb_render(buyer, uid, product, plan, key, plain=False):
             pass
     vals = {"buyer": esc(fb_mask_name(buyer)), "uid": esc(fb_mask_edge(uid)), "product": esc(product),
             "plan": esc(plan), "qty": "1", "key": esc(fb_mask_edge(key))}
-    return re.sub(r"\{(buyer|uid|product|plan|qty|key)\}", lambda m: vals[m.group(1)], t)
+
+    def put(m):
+        if m.group(1):
+            return vals[m.group(1)]
+        e = fb_slot(m.group(2), plain)
+        return e + (m.group(3) if e else "")           # empty slot: no emoji and no leftover space
+    return re.sub(r"\{(buyer|uid|product|plan|qty|key)\}|\{e_(title|buyer|uid|product|plan|qty|key|status)\}( ?)", put, t)
 
 
 def fb_markup():
@@ -2017,9 +2081,10 @@ def fb_send(buyer, uid, product, plan, key, test=False):
     try:
         if not test and get_setting("fb_on", "0") != "1":
             return False, "Feedback channel is OFF"
-        chat = fb_chat_id(get_setting("fb_chat", ""))
+        chat = fb_target()
         if not chat:
-            msg = "Channel link is missing or not valid (use https://t.me/yourchannel, @yourchannel or the chat ID -100...)"
+            msg = ("Channel not found. A private invite link (t.me/+...) cannot be used. Add the bot as ADMIN of the channel "
+                   "(it is then detected automatically - see 'Detected channels' below), or type the chat ID -100... / a public @channel")
             set_setting("fb_last", msg)
             return False, msg
         text = fb_render(buyer, uid, product, plan, key)
@@ -2040,8 +2105,9 @@ def fb_send(buyer, uid, product, plan, key, test=False):
             except Exception as e:
                 err = str(e)[:150]
         low = err.lower()
-        msg = "FAILED: " + err + (" -> add the bot as ADMIN of the channel (permission: Post messages)"
-                                  if any(w in low for w in ("chat not found", "forbidden", "rights", "not enough")) else "")
+        msg = "FAILED: " + err + (" -> add THIS bot (@%s, the bot of Admin > Telegram) as ADMIN of the channel with permission Post messages"
+                                  % ((bot.me_cached() or {}).get("username", "?"))
+                                  if any(w in low for w in ("chat not found", "forbidden", "rights", "not enough", "member")) else "")
         set_setting("fb_last", msg)
         return False, msg
     except Exception as e:
@@ -5526,14 +5592,18 @@ if "v18.7 speed" not in _t and "</style>" in _t:
     TEMPLATES["abase.html"] = _t.replace("</style>", _ADMIN_FAST_CSS + "</style>", 1)
 
 TEMPLATES["admin_feedback.html"] = r"""{% extends 'abase.html' %}{% block c %}<h2>{{ic('send',24)}} Customer Feedback Channel</h2>
-<div class=card><p class=mu>Every delivered purchase (panel or API) is posted to your channel. Buyer name, user ID and key are <b>hidden</b> (AB******YZ). Panel / API is never shown. Add your Telegram bot (Admin &gt; Telegram) as <b>admin</b> of the channel first.</p>
+<div class=card><p class=mu>Every delivered purchase (panel or API) is posted to your channel. Buyer name, user ID and key are <b>hidden</b> (D***n). Panel / API is never shown. Add your Telegram bot (Admin &gt; Telegram) as <b>admin</b> of the channel first.</p>
+<p class=mu>Posting bot: <b>{% if me %}@{{ me }}{% else %}not connected (Admin &gt; Telegram){% endif %}</b> &mdash; this exact bot must be <b>admin</b> of the channel.</p>
+{% if det %}<p class=mu>Detected channels (bot is admin there):</p>{% for cid, title in det %}<form method=post style="display:inline"><input type=hidden name=action value=use><input type=hidden name=chat value="{{ cid }}"><button class=btn>Use: {{ title }}</button></form> {% endfor %}{% else %}<p class=mu>No channel detected yet. Add the bot as admin of the channel (or post any message in the channel after that) and reload this page.</p>{% endif %}
 <form method=post><input type=hidden name=action value=save>
 <p class=mu>Post purchases to the channel</p><select name=fb_on style="width:100%"><option value="1" {{ 'selected' if v.fb_on=='1' }}>ON</option><option value="0" {{ 'selected' if v.fb_on!='1' }}>OFF</option></select>
 <p class=mu>Channel link or chat ID (https://t.me/yourchannel, @yourchannel or -100...)</p><input name=fb_chat value="{{ v.fb_chat }}" placeholder="https://t.me/yourchannel" style="width:100%">
 <p class=mu>Your shop bot username for the button (people tap it and go straight to that bot)</p><input name=fb_bot value="{{ v.fb_bot }}" placeholder="@YourShopBot" style="width:100%">
 <p class=mu>Button text</p><input name=fb_btn value="{{ v.fb_btn }}" placeholder="Buy Your Keys" style="width:100%">
 <p class=mu>Button premium emoji ID (optional, digits only)</p><input name=fb_btn_emoji value="{{ v.fb_btn_emoji }}" style="width:100%">
-<p class=mu>Message text</p><textarea name=fb_text rows=12 style="width:100%">{{ v.fb_text }}</textarea>
+<p class=mu><b>Premium emoji, one for each place</b> (digits only; empty = normal emoji / none)</p>
+{% for a, fb, lab in slots %}<p class=mu>{{ fb }} {{ lab }}</p><input name="fb_e_{{ a }}" value="{{ v['fb_e_' ~ a] }}" placeholder="premium emoji ID" style="width:100%">{% endfor %}
+<p class=mu>Message text (put <code>{e_title}</code> <code>{e_buyer}</code> <code>{e_uid}</code> <code>{e_product}</code> <code>{e_plan}</code> <code>{e_qty}</code> <code>{e_key}</code> <code>{e_status}</code> where each emoji should appear)</p><textarea name=fb_text rows=12 style="width:100%">{{ v.fb_text }}</textarea>
 <p class=mu>Fill-ins: <code>{buyer}</code> <code>{uid}</code> <code>{product}</code> <code>{plan}</code> <code>{qty}</code> <code>{key}</code>. Bold etc.: <code>&lt;b&gt;text&lt;/b&gt;</code>, <code>&lt;code&gt;{key}&lt;/code&gt;</code>.<br>
 <b>Premium emoji:</b> write a normal emoji + its ID in braces, e.g. <code>&#128511;{PREMIUM_ID}</code> (digits instead of PREMIUM_ID). Emoji from Admin &gt; Telegram &gt; Premium emoji picker also turn premium by themselves.</p>
 <p class=mu>Last result: <b>{{ v.fb_last or '-' }}</b></p>
@@ -5550,7 +5620,7 @@ app.jinja_env.loader = DictLoader(TEMPLATES)
 @app.route("/admin/feedback", methods=["GET", "POST"])
 @admin_required
 def admin_feedback():
-    keys = ("fb_on", "fb_chat", "fb_bot", "fb_btn", "fb_btn_emoji", "fb_text")
+    keys = ("fb_on", "fb_chat", "fb_bot", "fb_btn", "fb_btn_emoji", "fb_text") + tuple("fb_e_" + a for a, _, _ in FB_SLOTS)
     if request.method == "POST":
         f = request.form
         for k in keys:
@@ -5558,10 +5628,14 @@ def admin_feedback():
                 v = f[k].strip()
                 if k == "fb_on" and v not in ("0", "1"):
                     continue
-                if k == "fb_btn_emoji" and v and not v.isdigit():
-                    flash("Button emoji ID must be digits only", "err")
+                if (k == "fb_btn_emoji" or k.startswith("fb_e_")) and v and not v.isdigit():
+                    flash("Premium emoji ID must be digits only (%s)" % k, "err")
                     continue
                 set_setting(k, v)
+        if f.get("action") == "use" and f.get("chat"):
+            set_setting("fb_chat", f.get("chat").strip())
+            flash("Channel selected", "ok")
+            return redirect("/admin/feedback")
         if f.get("action") == "test":
             ok, msg = fb_send("Sample User", "5012345679", "SAMPLE PRODUCT", "1 HOURS", "RE1234567890ABCD4X", test=True)
             flash(("Test post sent to the channel. " if ok else "Test failed: ") + msg, "ok" if ok else "err")
@@ -5569,9 +5643,13 @@ def admin_feedback():
             flash("Saved", "ok")
         return redirect("/admin/feedback")
     v = {k: get_setting(k, "") for k in keys + ("fb_last",)}
-    v["fb_text"] = v["fb_text"] or FB_DEFAULT_TEXT
+    v["fb_text"] = fb_template()
     v["fb_btn"] = v["fb_btn"] or "Buy Your Keys"
-    return render_template("admin_feedback.html", v=v, page="feedback")
+    try:
+        me = (bot.me_cached() or {}).get("username", "")
+    except Exception:
+        me = ""
+    return render_template("admin_feedback.html", v=v, page="feedback", slots=FB_SLOTS, det=fb_detected(), me=me)
 
 
 # ---- v10.11: BOT MAKE (resellers create their own bot from the website) -> botmake.py

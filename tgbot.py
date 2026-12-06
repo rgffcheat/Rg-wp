@@ -162,6 +162,7 @@ class Bot:
         self._tok_seen = None
         self._loader = None
         self._wake = threading.Event()
+        self.on_chat = None                 # (chat dict, present bool) -> None : bot added to / removed from a channel
 
     def _note(self, ok, chat_id, what, err=""):
         self.log.appendleft((int(time.time()), ok, str(chat_id), what, err))
@@ -477,7 +478,7 @@ class Bot:
                     self.api("deleteWebhook", _timeout=10)
                     self._hook_cleared = tok
                 ups = self.api("getUpdates", _timeout=25, offset=self._offset, timeout=8,
-                               allowed_updates=["message", "callback_query"]) or []
+                               allowed_updates=["message", "callback_query", "my_chat_member", "channel_post"]) or []
                 if self.get_token() != tok:            # changed while waiting: drop these updates
                     continue
                 self.poll_err = ""
@@ -493,6 +494,18 @@ class Bot:
                 time.sleep(3)
 
     def _handle(self, u):
+        try:
+            mc = u.get("my_chat_member")
+            cp = u.get("channel_post")
+            if mc and self.on_chat and (mc.get("chat") or {}).get("type") in ("channel", "supergroup", "group"):
+                st = (mc.get("new_chat_member") or {}).get("status")
+                self.on_chat(mc["chat"], st in ("administrator", "creator", "member"))
+                return
+            if cp and self.on_chat:
+                self.on_chat(cp["chat"], True)
+                return
+        except Exception:
+            pass
         m = u.get("message")
         if m and m.get("chat", {}).get("type") == "private":
             cid = m["chat"]["id"]
