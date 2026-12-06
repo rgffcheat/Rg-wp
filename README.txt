@@ -47,8 +47,7 @@ SLOW SITE FIX: the admin background picture (up to 12 MB) was read from the data
   Now: settings are cached in memory, lists are built with 4 queries in total, database indexes added, pages are gzip-compressed (about 30x smaller), keys are added in one go.
 NO PAGE REFRESH: every Save / Delete / Add / Move / Hide button inside the admin and reseller pages now works in the background (file nav.js).
   Only the page content changes, the scroll position stays, and a small message pops up on top ("Product name saved" ...). Confirm boxes still work.
-KEEP-ALIVE (Render): the site pings its own /health every 4 minutes (KEEP_ALIVE_INTERVAL seconds, default 240). It only runs when RENDER_EXTERNAL_URL exists, so on Railway it stays off.
-  Extra safety: add https://YOUR-DOMAIN/health to a free uptime monitor (UptimeRobot / cron-job.org) every 4-5 minutes. A site that is already asleep cannot wake itself.
+KEEP-ALIVE: removed (the site no longer pings itself). The /health route is still there for health checks.
 RUN ON ONE PLATFORM AT A TIME: Render uses Procfile / render.yaml.txt, Railway uses railway.json. Never run the same Telegram bot token on both.
 
 RENDER DEPLOY
@@ -58,7 +57,7 @@ RENDER DEPLOY
    Start: gunicorn app:app --workers 1 --threads 32 --timeout 120 --bind 0.0.0.0:$PORT
 3. Environment variables: ADMIN_USER, ADMIN_PASS, SECRET_KEY
 4. Admin: https://YOUR-APP.onrender.com/admin   Reseller: /login
-Keep-alive: automatic (uses RENDER_EXTERNAL_URL, pings /health every 10 min).
+Keep-alive: removed.
 
 ADMIN LOGIN
 Admin login is fixed in app.py (ADMIN_USER / ADMIN_PASS at the top). Change it there when ready.
@@ -324,3 +323,7 @@ Admin > Gateway > "Binance Pay (USDT)": paste Merchant API Key + Secret, set the
 Binance Merchant Portal > Developers > Webhooks: set the URL shown there (/bnpay/webhook) for instant confirmation (optional - the site also checks every 5 s).
 Customer: Add balance > choose amount > "Pay with Binance (USDT)" > pays the USDT shown > balance is added automatically, any hour.
 Safety: balance is added ONLY after a signed Binance "Query Order" says PAID with the right currency and amount; one order can be credited only once.
+
+v18.10
+- Reseller device approval REMOVED: a reseller logs in with username + password only, from any browser (no admin Accept / Reject, no waiting page). Admin login protection is unchanged.
+- Dashboard: round Telegram Support button (bottom-right). Set your username in Admin > Logo & Theme > "Support button (Telegram)". Empty = button hidden.

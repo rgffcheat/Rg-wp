@@ -1723,15 +1723,6 @@ def reseller_required(f):
         if session.get("pwh") and session["pwh"] != pw_fp(r):     # password was changed elsewhere
             session.clear()
             return redirect("/login")
-        if r["role"] != "user" and dev_check_on() and not device_ok(r["id"]):      # devices are for resellers only
-            if get_setting("upg_%d" % r["id"]) == "1" and re.fullmatch(r"[0-9a-f]{32}", request.cookies.get("rgd", "")):
-                set_setting("upg_%d" % r["id"], "0")          # just upgraded: this logged-in browser becomes his first approved device
-                q("INSERT INTO devices(reseller_id,dev_id,label,ip,status,created,decided,last_seen) VALUES(?,?,?,?,?,?,?,?)",
-                  (r["id"], request.cookies["rgd"], ua_label(request.headers.get("User-Agent", "")), request.remote_addr,
-                   "approved", int(time.time()), int(time.time()), int(time.time())), commit=True)
-            else:
-                session.clear()
-                return blocked_page()
         if (r["role"] == "user" and not (r["tg_chat"] or "").strip() and link_required()
                 and not request.path.startswith(LINK_OK)):          # users must link Telegram first (website -> bot)
             return redirect("/link-telegram")
@@ -1822,11 +1813,6 @@ def claim_admin(chat_id, secret):
         return True
     _CLAIMS.append(now)
     return False
-
-
-def dev_check_on():
-    """Device approval is active only when the admin has set his Telegram ID (so nobody can get locked out)."""
-    return get_setting("dev_check", "1") == "1" and bool(tg_admin()) and bool(tg_token())
 
 
 def esc(v):
@@ -2306,48 +2292,10 @@ def set_dev_cookie(resp, dev, is_new):
     return resp
 
 
-def device_blocked_any(dev):
-    return bool(q("SELECT 1 FROM devices WHERE dev_id=? AND status='denied'", (dev,), one=True)
-                or q("SELECT 1 FROM adm_devices WHERE dev_id=? AND status='denied'", (dev,), one=True))
-
-
-def device_ok(rid):
-    d = request.cookies.get("rgd", "")
-    if not re.fullmatch(r"[0-9a-f]{32}", d):
-        return False
-    row = q("SELECT id FROM devices WHERE reseller_id=? AND dev_id=? AND status='approved'", (rid, d), one=True)
-    if row:
-        q("UPDATE devices SET last_seen=? WHERE id=?", (int(time.time()), row["id"]), commit=True)
-    return bool(row)
-
-
 def blocked_page(msg=None):
     resp = make_response(render_template("blocked.html", msg=msg), 403)
     resp.headers["Cache-Control"] = "no-store"
     return resp
-
-
-def ask_admin_approval(r, dev):
-    """Create / refresh a pending device row and send the Accept / Reject message to the admin."""
-    now = int(time.time())
-    d = q("SELECT * FROM devices WHERE reseller_id=? AND dev_id=?", (r["id"], dev), one=True)
-    label = ua_label(request.headers.get("User-Agent", ""))
-    if d and d["status"] == "pending" and now - d["created"] < 120:
-        return d["id"]                                   # request already sent a moment ago
-    if d:
-        did = d["id"]
-        q("UPDATE devices SET status='pending', created=?, label=?, ip=? WHERE id=?",
-          (now, label, request.remote_addr, did), commit=True)
-    else:
-        did = q("INSERT INTO devices(reseller_id,dev_id,label,ip,status,created) VALUES(?,?,?,?,?,?)",
-                (r["id"], dev, label, request.remote_addr, "pending", now), commit=True)
-    bot.send(tg_admin(),
-             "<blockquote>\U0001F514 <b>NEW DEVICE LOGIN REQUEST</b></blockquote>\n\n"
-             "\U0001F464 Reseller: <b>%s</b>\n\U0001F4F1 Device: %s\n\U0001F310 IP: <code>%s</code>\n"
-             "\U0001F552 Time: %s\n\nAllow this device to open the panel?"
-             % (esc(r["username"]), esc(label), esc(request.remote_addr), fmt(now)),
-             [[("\u2705 Accept", "dv:a:%d" % did), ("\u274C Reject", "dv:d:%d" % did)]])
-    return did
 
 
 def pw_fp(r):
@@ -2588,8 +2536,8 @@ def do_login():
 
     def out(resp):
         return set_dev_cookie(resp, dev, is_new)
-    if dev_check_on() and device_blocked_any(dev):          # rejected device: the login page is never shown
-        return out(blocked_page())
+    if tg_admin() and tg_token() and q("SELECT 1 FROM adm_devices WHERE dev_id=? AND status='denied'", (dev,), one=True):
+        return out(blocked_page())                          # admin-rejected browser (admin login only); resellers have NO device approval
     if request.method == "POST":
         u = request.form.get("username", "").strip()
         raw = request.form.get("password", "")
@@ -2611,45 +2559,11 @@ def do_login():
                     session["rid"] = r["id"]
                     session["pwh"] = pw_fp(r)
                     return out(with_theme(redirect("/dashboard"), r))
-                if dev_check_on():
-                    d = q("SELECT * FROM devices WHERE reseller_id=? AND dev_id=?", (r["id"], dev), one=True)
-                    if d and d["status"] == "denied":
-                        return out(blocked_page())
-                    if not d or d["status"] != "approved":
-                        ask_admin_approval(r, dev)
-                        session.clear()
-                        session["pre"] = dict(rid=r["id"], dev=dev, ts=int(time.time()))
-                        return out(redirect("/login/wait"))
                 return out(with_theme(redirect(next_step(r, dev, fresh=True)), r))
         else:
             rl_hit("ip:" + ip)
             flash("Invalid username or password", "err")
     return out(make_response(render_template("login.html", title="Login", action=request.path, signup=(request.path == "/login" and signup_on()), u=request.args.get("u", ""))))
-
-
-@app.route("/login/wait")
-def login_wait():
-    r, p = pre_reseller()
-    if not r:
-        return redirect("/login")
-    return render_template("login_wait.html", title="Approval needed")
-
-
-@app.route("/login/status")
-def login_status():
-    r, p = pre_reseller()
-    if not r:
-        return jsonify(status="gone", next="/login")
-    d = q("SELECT * FROM devices WHERE reseller_id=? AND dev_id=?", (r["id"], p["dev"]), one=True)
-    if not d:
-        return jsonify(status="gone", next="/login")
-    if d["status"] == "approved" and request.cookies.get("rgd") == p["dev"]:
-        return with_theme(jsonify(status="approved", next=next_step(r, p["dev"])), r)
-    if d["status"] == "denied":
-        return jsonify(status="denied", next="/login")
-    if int(time.time()) - d["created"] > 600:
-        return jsonify(status="expired", next="/login")
-    return jsonify(status="pending")
 
 
 @app.route("/login/otp_status")
@@ -2760,6 +2674,16 @@ def logout():
 
 
 # ---------------------------------------------------------------- reseller panel
+def support_link():
+    """Telegram link for the floating Support button on the dashboard (Admin > Logo & Theme > Support button). '' = button hidden."""
+    v = (get_setting("support_tg", "") or "").strip()
+    if re.fullmatch(r"[A-Za-z][A-Za-z0-9_]{4,31}", v):
+        return "https://t.me/" + v
+    if re.fullmatch(r"\d{5,15}", v):
+        return "tg://user?id=" + v
+    return ""
+
+
 @app.route("/dashboard")
 @reseller_required
 def dashboard():
@@ -2777,7 +2701,7 @@ def dashboard():
         products=q("SELECT COUNT(*) FROM products", one=True)[0],
         month_name=time.strftime("%B %Y", lt))
     recent = q("SELECT * FROM license_keys WHERE reseller_id=? ORDER BY id DESC LIMIT 5", (rid,))
-    return render_template("dashboard.html", r=request.r, st=stats, recent=recent, page="dashboard")
+    return render_template("dashboard.html", r=request.r, st=stats, recent=recent, support_url=support_link(), page="dashboard")
 
 
 @app.route("/generate")
@@ -2877,42 +2801,7 @@ def settings():
 @app.route("/security", methods=["GET", "POST"])
 @reseller_only
 def security():
-    r = request.r
-    if request.method == "POST":
-        a = request.form.get("action")
-        if a == "otp_on":
-            if not r["tg_chat"]:
-                flash("Your Telegram is not linked yet. Ask admin to add your Chat ID.", "err")
-            else:
-                q("UPDATE resellers SET otp_on=1 WHERE id=?", (r["id"],), commit=True)
-                flash("Login verification is ON", "ok")
-        elif a == "otp_off":
-            pw = request.form.get("password", "")
-            if check_password_hash(r["pw"], pw) or check_password_hash(r["pw"], pw.strip()):
-                q("UPDATE resellers SET otp_on=0 WHERE id=?", (r["id"],), commit=True)
-                flash("Login verification is OFF. Username + password is enough to log in.", "ok")
-            else:
-                flash("Wrong password", "err")
-        elif a == "alerts":
-            q("UPDATE resellers SET notify=?, low_bal=? WHERE id=?",
-              (1 if request.form.get("notify") else 0, max(num(request.form.get("low_bal")), 0), r["id"]), commit=True)
-            flash("Alert settings saved", "ok")
-        elif a == "test_alert":
-            if not r["tg_chat"]:
-                flash("Your Telegram is not linked yet. Ask admin to add your Chat ID.", "err")
-            else:
-                ok, err = send_bounded(r["tg_chat"], purchase_text("TEST PRODUCT", 1, 18, r["balance"], "TEST-KEY-0000", "panel")
-                                       + "\n\n<i>(this is only a test)</i>", what="test alert (%s)" % r["username"])
-                flash("Test alert sent to your Telegram" if ok else "Could not send: %s" % err, "ok" if ok else "err")
-        elif a == "rm_device":
-            q("DELETE FROM devices WHERE id=? AND reseller_id=?", (int(num(request.form.get("id"))), r["id"]), commit=True)
-            flash("Device removed", "ok")
-        return redirect("/security")
-    devs = q("SELECT * FROM devices WHERE reseller_id=? ORDER BY id DESC", (r["id"],))
-    tc = r["tg_chat"] or ""
-    return render_template("security.html", r=r, devs=devs, cur_dev=request.cookies.get("rgd", ""),
-                           tg_mask=("\u2022" * max(len(tc) - 3, 0) + tc[-3:]) if tc else "",
-                           bot_ready=bool(tg_token()), dev_on=dev_check_on(), page="security")
+    return redirect("/dashboard")          # the old device-approval page is gone
 
 
 # ---- wallet (UPI top-up)
@@ -3847,8 +3736,7 @@ def admin_reseller(rid):
             return admin_account_action(rid, a)
         return redirect("/admin/reseller/%d" % rid)
     cat = catalog(rid)
-    devs = q("SELECT * FROM devices WHERE reseller_id=? ORDER BY id DESC", (rid,))
-    return render_template("admin_reseller.html", r=r, cat=cat, devs=devs, seen=seen_unlinked(), page="resellers")
+    return render_template("admin_reseller.html", r=r, cat=cat, seen=seen_unlinked(), page="resellers")
 
 
 @app.route("/admin/gateway", methods=["GET", "POST"])
@@ -3963,7 +3851,6 @@ def admin_telegram():
                     flash("New token saved - @%s is running now. No redeploy needed." % info.get("username", "bot"), "ok")
                 else:
                     flash("Token saved, but Telegram could not be reached to check it (%s)." % info, "err")
-            set_setting("dev_check", "1" if f.get("dev_check") else "0")
             set_setting("otp_global", "1" if f.get("otp_global") else "0")
             set_setting("prem_on", "1" if f.get("prem_on") else "0")
             if not tok:
@@ -4029,12 +3916,12 @@ def admin_telegram():
     me = bot.me_cached() if tg_token() else None
     rs = q("SELECT id, username, tg_chat, otp_on, notify, active FROM resellers ORDER BY (tg_chat='' OR tg_chat IS NULL), username")
     return render_template("admin_telegram.html", me=me, has_token=bool(tg_token()), tail=tg_token()[-4:],
-                           admin_id=tg_admin(), dev_check=get_setting("dev_check", "1") == "1",
+                           admin_id=tg_admin(),
                            otp_global=otp_global_on(), rs=rs, log=list(bot.log), poll_err=bot.poll_err, me_err=bot.me_err,
                            sent_ok=bot.sent_ok, sent_fail=bot.sent_fail, seen=seen_unlinked(),
                            tok_src=tg_token_source(), roles=emoji_roles(), extras=emoji_extras(),
                            cat=bot.catalog(), n_over=len(emoji_overrides()),
-                           active=dev_check_on(), prem_on=get_setting("prem_on", "1") == "1", prem=bot.status(), page="telegram",
+                           prem_on=get_setting("prem_on", "1") == "1", prem=bot.status(), page="telegram",
                            chat_pending=mask_id((session.get("adm_newchat") or {}).get("id", "")), admin_mask=mask_id(tg_admin()))
 
 
@@ -4135,22 +4022,6 @@ def admin_emoji_bulk():
         bot.refresh_map()
         schedule_emoji_backup()
     return jsonify(ok=bool(n), n=n)
-
-
-@app.route("/admin/devices", methods=["GET", "POST"])
-@admin_required
-def admin_devices():
-    if request.method == "POST":
-        a, did = request.form.get("action"), int(num(request.form.get("id")))
-        if a in ("approve", "deny"):
-            device_decision(did, a == "approve")
-        elif a == "delete":
-            q("DELETE FROM devices WHERE id=?", (did,), commit=True)
-        flash("Done", "ok")
-        return redirect("/admin/devices")
-    rows = q("SELECT d.*, r.username FROM devices d JOIN resellers r ON r.id=d.reseller_id "
-             "ORDER BY (d.status='pending') DESC, d.id DESC LIMIT 300")
-    return render_template("admin_devices.html", rows=rows, page="devices")
 
 
 @app.route("/admin/broadcast", methods=["GET", "POST"])
@@ -4739,13 +4610,24 @@ def admin_branding():
             else:
                 set_setting("site_name", nm)
                 flash("Site name saved: %s. It is now used everywhere on the website." % nm, "ok")
+        elif a == "support":
+            v = request.form.get("support_tg", "").strip()
+            v = re.sub(r"^(https?://)?(www\.)?(t\.me|telegram\.me)/", "", v, flags=re.I).lstrip("@").split("?")[0].strip("/")
+            if not v:
+                set_setting("support_tg", "")
+                flash("Support button removed from the dashboard", "ok")
+            elif re.fullmatch(r"[A-Za-z][A-Za-z0-9_]{4,31}", v) or re.fullmatch(r"\d{5,15}", v):
+                set_setting("support_tg", v)
+                flash("Support button saved. It now shows on the dashboard.", "ok")
+            else:
+                flash("Enter your Telegram username (like @yourname) or a t.me link", "err")
         elif a == "look":
             set_setting("site_mode", "light" if request.form.get("mode") == "light" else "dark")
             set_setting("signup_on", "1" if request.form.get("signup") else "0")
             flash("Saved", "ok")
         return redirect("/admin/branding")
     return render_template("admin_branding.html", site_name=brand_name(), default_name=BRAND, has_logo=bool(get_setting("logo_data")), has_bg=bool(get_setting("bg_data")), bg_dim=get_setting("bg_dim", "mid"),
-                           mode=get_setting("site_mode", "dark"), signup=signup_on(), page="branding")
+                           mode=get_setting("site_mode", "dark"), signup=signup_on(), support_tg=get_setting("support_tg", ""), page="branding")
 
 
 # ---------------------------------------------------------------- admin: backup / restore
@@ -5237,15 +5119,6 @@ def auth_google_callback(rest=None):
         session["rid"] = r["id"]
         session["pwh"] = pw_fp(r)
         return out(with_theme(redirect("/dashboard"), r))
-    if dev_check_on():                                        # upgraded to FULL RESELLER: same device + code rules as the password login
-        d = q("SELECT * FROM devices WHERE reseller_id=? AND dev_id=?", (r["id"], dev), one=True)
-        if d and d["status"] == "denied":
-            return out(blocked_page())
-        if not d or d["status"] != "approved":
-            ask_admin_approval(r, dev)
-            session.clear()
-            session["pre"] = dict(rid=r["id"], dev=dev, ts=int(time.time()))
-            return out(redirect("/login/wait"))
     return out(with_theme(redirect(next_step(r, dev, fresh=True)), r))
 
 
@@ -5515,22 +5388,6 @@ def admin_bulk_price():
     return render_template("admin_bulk_price.html", cnt=cnt, page="bulkprice")
 
 
-# ---------------------------------------------------------------- keep-alive (Render never sleeps)
-def keep_alive():
-    url = (os.environ.get("KEEP_ALIVE_URL") or os.environ.get("RENDER_EXTERNAL_URL") or "").rstrip("/")
-    if not url:
-        return
-    import requests
-    time.sleep(60)
-    while True:
-        try:
-            requests.get(url + "/health", timeout=20, headers={"User-Agent": "keep-alive"})
-        except Exception:
-            pass
-        time.sleep(max(60, int(os.environ.get("KEEP_ALIVE_INTERVAL", "240"))))     # v18: every 4 minutes
-
-
-threading.Thread(target=keep_alive, daemon=True, name="keep-alive").start()
 threading.Thread(target=topup_worker, daemon=True, name="topup-worker").start()
 threading.Thread(target=backup_worker, daemon=True, name="auto-backup").start()
 threading.Thread(target=auto_price_worker, daemon=True, name="auto-price").start()

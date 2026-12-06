@@ -385,4 +385,49 @@ window.addEventListener('beforeunload',function(e){if(bar.isConnected&&rows().le
 assert "bulkf" in _m
 T["admin_products.html"] = _m
 
+# ---- v18.10: reseller device approval REMOVED; floating Telegram support button on the dashboard
+T.pop("login_wait.html", None)
+T.pop("admin_devices.html", None)
+_cut("admin_reseller.html", "{% if r.role!='user' %}<div class=card><h3>{{ic('shield2',20)}} Devices</h3>", "<div class=card><h3>{{ic('bell',20)}} Telegram alerts")
+_del("abase.html", '<a href="/admin/devices" class="{{\'on\' if page==\'devices\'}}">Devices</a>')
+_i = T["rbase.html"].index('<a href="/security"')
+_j = T["rbase.html"].index("</a>", _i) + 4
+T["rbase.html"] = T["rbase.html"][:_i] + T["rbase.html"][_j:]
+_a = T["admin_telegram.html"]
+_i = _a.find('<div style="margin-top:8px">Device approval:')
+if _i >= 0:
+    _a = _a[:_i] + _a[_a.index("</div>", _a.index("(active when", _i)) + 6:]
+_i = _a.find("<label class=mu", _a.find("name=dev_check") - 160)
+if "name=dev_check" in _a:
+    _i = _a.rfind("<label", 0, _a.index("name=dev_check"))
+    _a = _a[:_i] + _a[_a.index("</label>", _i) + 8:]
+T["admin_telegram.html"] = _a
+
+T["admin_branding.html"] = T["admin_branding.html"].replace("<h2>{{ic('image',24)}} Logo &amp; Theme</h2>", """<div class=card><h3>{{ic('send',20)}} Support button (Telegram)</h3>
+<p class=mu>A round Telegram button appears at the bottom-right of the dashboard. When a reseller taps it, Telegram opens a chat with <b>you</b>. Type your Telegram <b>username</b> (like <code>@yourname</code>) or your <code>t.me</code> link. Leave empty to hide the button.</p>
+<form method=post><input type=hidden name=action value=support>
+<input name=support_tg value="{{support_tg}}" maxlength=80 style="width:100%" placeholder="@yourname  or  https://t.me/yourname">
+<button class=g style="margin-top:12px">{{ic('save')}} Save support button</button></form>
+<p class=hint>Your username is in Telegram &rarr; Settings &rarr; Username. A numeric ID also works, but a username is more reliable.</p></div>
+<h2>{{ic('image',24)}} Logo &amp; Theme</h2>""", 1)
+assert "support_tg" in T["admin_branding.html"]
+
+T["dashboard.html"] = T["dashboard.html"].replace("{% endblock %}", """{% if support_url %}
+<style>
+.tgs{position:fixed;right:18px;bottom:calc(18px + env(safe-area-inset-bottom,0px));z-index:40;display:flex;align-items:center;gap:10px;text-decoration:none!important}
+.tgs .lb{padding:7px 13px;border-radius:999px;font-size:13px;font-weight:700;letter-spacing:.02em;color:#fff;background:rgba(10,20,38,.88);border:1px solid rgba(56,189,248,.45);backdrop-filter:blur(8px);box-shadow:0 6px 20px rgba(0,0,0,.35);white-space:nowrap;opacity:0;transform:translateX(8px);transition:.25s;pointer-events:none}
+.tgs:hover .lb,.tgs:focus-visible .lb{opacity:1;transform:none}
+.tgs .bt{position:relative;width:58px;height:58px;border-radius:50%;display:flex;align-items:center;justify-content:center;background:linear-gradient(145deg,#38bdf8,#1d8fe1 55%,#0f6cc0);box-shadow:0 10px 28px rgba(29,143,225,.55),inset 0 1px 0 rgba(255,255,255,.45),inset 0 -3px 8px rgba(0,0,0,.18);transition:transform .2s}
+.tgs:hover .bt{transform:scale(1.08) rotate(-4deg)}.tgs:active .bt{transform:scale(.94)}
+.tgs .bt::before{content:"";position:absolute;inset:-6px;border-radius:50%;border:2px solid rgba(56,189,248,.55);animation:tgp 2.4s ease-out infinite}
+@keyframes tgp{0%{transform:scale(.88);opacity:.9}100%{transform:scale(1.32);opacity:0}}
+.tgs svg{width:30px;height:30px;margin-left:-2px;filter:drop-shadow(0 2px 3px rgba(0,0,0,.25))}
+@media(max-width:600px){.tgs .lb{display:none}.tgs .bt{width:54px;height:54px}}
+@media(prefers-reduced-motion:reduce){.tgs .bt::before{animation:none}}
+</style>
+<a class="tgs" href="{{support_url}}" target="_blank" rel="noopener" aria-label="Contact support on Telegram" title="Support on Telegram"><span class="lb">Support &middot; Telegram</span>
+<span class="bt"><svg viewBox="0 0 24 24" fill="none" aria-hidden="true"><path d="M21.4 3.6 2.9 10.7c-.9.35-.88 1.6.03 1.9l4.6 1.5 1.8 5.5c.25.75 1.2.95 1.75.35l2.5-2.6 4.7 3.45c.65.48 1.58.12 1.76-.67L22.9 5.1c.2-.95-.75-1.78-1.5-1.5Z" fill="#fff"/><path d="m8.2 14 9.3-6.6c.3-.2.55.2.3.43l-7.1 6.5-.3 3.4-.5-1.7Z" fill="#1d8fe1" opacity=".35"/></svg></span></a>
+{% endif %}{% endblock %}""", 1)
+assert "tgs" in T["dashboard.html"]
+
 TEMPLATES = T
