@@ -430,4 +430,125 @@ T["dashboard.html"] = T["dashboard.html"].replace("{% endblock %}", """{% if sup
 {% endif %}{% endblock %}""", 1)
 assert "tgs" in T["dashboard.html"]
 
+# ---- v18.10: sub-resellers (reseller pages, menu link, dashboard button, admin switch)
+T["rbase.html"] = T["rbase.html"].replace("""<a href="/wallet" class="{{'on' if page=='wallet'}}">{{ic('wallet')}} Add Balance</a>""",
+ """<a href="/wallet" class="{{'on' if page=='wallet'}}">{{ic('wallet')}} Add Balance</a>
+{% if sub_allowed(r) %}<a href="/sub" class="{{'on' if page=='sub'}}">{{ic('user')}} My Resellers</a>{% endif %}""", 1)
+assert "My Resellers" in T["rbase.html"]
+T["dashboard.html"] = T["dashboard.html"].replace("""<a class="btn gen" href="/generate">{{ic('key',20)}} Generate New Key</a></div>""",
+ """<a class="btn gen" href="/generate">{{ic('key',20)}} Generate New Key</a>{% if sub_allowed(r) %}<a class="btn gen" href="/sub" style="margin-top:10px">{{ic('plus',20)}} Create Reseller</a>{% endif %}</div>""", 1)
+assert "Create Reseller" in T["dashboard.html"]
+
+T["sub_home.html"] = """{% extends 'rbase.html' %}{% block c %}
+<h2 style="margin-top:14px">My Resellers</h2><div class=mu>Create reseller accounts for your own customers. You set their prices, you add or take back their balance.</div>
+<div class=bal><small>YOUR BALANCE</small><b>{{r.balance|cur}}</b><span style="color:rgba(255,255,255,.85)">Your profit from your resellers' purchases so far: <b>{{earned|cur}}</b> (already in your balance)</span></div>
+<form class=card method=post action="/sub/create" autocomplete=off><h3>{{ic('plus',22)}} Create Reseller</h3>
+<p class=mu>Creating an account costs <b>{{fee|cur}}</b>. This amount is taken from your balance and becomes the <b>first balance of the new account</b>.</p>
+{% if r.balance < fee %}<div class="flash err">You need at least {{fee|cur}} in your balance. <a href="/wallet">Add balance</a></div>{% endif %}
+<input name=username placeholder="Username for the new reseller" required minlength=3 maxlength=32 style="width:100%;margin-top:6px" autocapitalize=off>
+<div style="display:flex;gap:8px;margin-top:10px"><input name=password id=sp placeholder="Password (min 6 characters)" required minlength=6 maxlength=64 style="flex:1;min-width:0">
+<button type=button class=o id=sg style="white-space:nowrap">Generate</button></div>
+<button class=genb style="margin-top:14px" {{'disabled' if r.balance < fee}}>{{ic('plus',20)}} Create Reseller ({{fee|cur}})</button></form>
+<script>document.getElementById('sg').onclick=function(){var c='abcdefghjkmnpqrstuvwxyzABCDEFGHJKLMNPQRSTUVWXYZ23456789',p='',a=new Uint32Array(10);crypto.getRandomValues(a);for(var i=0;i<10;i++)p+=c[a[i]%c.length];document.getElementById('sp').value=p}</script>
+<div class=card><h3>{{ic('user',22)}} Your resellers ({{rows|length}})</h3>
+{% if rows %}<div class=tw><table><tr><th>Username</th><th>Balance</th><th>Profit</th><th>Status</th></tr>
+{% for x in rows %}<tr><td><a href="/sub/{{x.id}}"><b>{{x.username}}</b></a><div class=mu>{{x.kc}} keys</div></td><td>{{x.balance|cur}}</td><td>{{x.earned|cur}}</td>
+<td><a href="/sub/{{x.id}}">{% if x.sub_ban or not x.active %}<span class="pill e">Banned</span>{% else %}<span class="pill a">Manage</span>{% endif %}</a></td></tr>{% endfor %}</table></div>
+{% else %}<div class=mu>No resellers yet. Create your first one above.</div>{% endif %}</div>{% endblock %}"""
+
+T["sub_manage.html"] = """{% extends 'rbase.html' %}{% block c %}
+<div style="margin-top:14px"><a href="/sub" class=mu>{{ic('back',14)}} My Resellers</a></div>
+<h2 style="margin-top:6px">{{ch.username}} {% if ch.sub_ban or not ch.active %}<span class="pill e">Banned</span>{% else %}<span class="pill a">Active</span>{% endif %}</h2>
+<div class=bal><small>{{ch.username|upper}} BALANCE</small><b>{{ch.balance|cur}}</b><span style="color:rgba(255,255,255,.85)">Your balance: <b>{{r.balance|cur}}</b></span></div>
+<div class=grid><div class=stat><small class=mu>KEYS BOUGHT</small><b>{{st.n}}</b></div><div class=stat><small class=mu>TOTAL SPENT</small><b>{{st.spent|cur}}</b></div><div class=stat><small class=mu>YOUR PROFIT</small><b>{{earned|cur}}</b></div></div>
+
+<div class=card><h3>{{ic('wallet',22)}} Balance</h3>
+<p class=mu><b>Add</b> sends money from your balance to {{ch.username}}. <b>Deduct</b> takes it back from {{ch.username}} into your balance.</p>
+<form method=post style="display:flex;gap:8px;flex-wrap:wrap"><input type=number name=amount min=1 step=any placeholder="Amount" required style="flex:1;min-width:120px">
+<button class=genb name=action value=add style="flex:1;min-width:120px;margin:0">+ Add</button>
+<button class="o" name=action value=take style="flex:1;min-width:120px" onclick="return confirm('Take this amount back from {{ch.username}}?')">&minus; Deduct</button></form></div>
+
+<div class=card><h3>{{ic('lock',22)}} Account</h3>
+<form method=post style="display:flex;gap:8px;flex-wrap:wrap;align-items:center"><input name=password placeholder="New password (min 6)" minlength=6 maxlength=64 required style="flex:1;min-width:160px">
+<button class=genb name=action value=password style="margin:0;flex:0 0 auto">Change password</button></form>
+<form method=post style="margin-top:12px"><input type=hidden name=action value="{{'unban' if ch.sub_ban else 'ban'}}">
+{% if ch.sub_ban %}<button class=genb>Unban {{ch.username}}</button>{% else %}<button class="o" style="color:#fb7185" onclick="return confirm('Ban {{ch.username}}? He cannot login and his API stops.')">Ban {{ch.username}}</button>{% endif %}</form></div>
+
+<form class=card method=post id=pf><input type=hidden name=action value=products>
+<h3>{{ic('box',22)}} Products &amp; prices</h3>
+<p class=mu>Untick a product to <b>hide</b> it from {{ch.username}}. His price = <b>your price</b> + your markup. A plan's &#8377; markup beats the product %, which beats the all-products %. The extra money goes to your balance on every purchase.</p>
+<div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin:10px 0"><b>All products:</b> + <input name=all_pct id=allp value="{{all_pct}}" type=number step=any min=0 max=1000 placeholder="0" style="width:90px"> %</div>
+<div class=tw><table id=pt>
+{% for p in view %}<tr class=ph data-p="{{p.id}}"><td colspan=4 style="background:rgba(255,255,255,.04)"><label style="display:flex;gap:8px;align-items:center;flex-wrap:wrap"><input type=checkbox name="vis_{{p.id}}" value=1 {{'checked' if p.visible}} style="width:auto"> <b>{{p.name}}</b>
+<span class=mu style="margin-left:auto">+ <input class=pp name="pp_{{p.id}}" value="{{p.pct}}" type=number step=any min=0 max=1000 placeholder="%" style="width:80px"> %</span></label></td></tr>
+{% for pl in p.plans %}<tr class=plr data-p="{{p.id}}" data-base="{{pl.base}}"><td>{{pl.name}}</td><td class=mu>Your price {{pl.base|cur}}</td>
+<td>+ {{CURRENCY}}<input class=pfx name="pf_{{pl.id}}" value="{{pl.flat}}" type=number step=any min=0 placeholder="0" style="width:90px"></td><td><b class=np>{{pl.price|cur}}</b></td></tr>{% endfor %}
+{% else %}<tr><td class=mu>No products available.</td></tr>{% endfor %}</table></div>
+<button class=genb style="margin-top:14px">{{ic('save',20)}} Save products &amp; prices</button></form>
+<script>(function(){var cur='{{CURRENCY}}';function g(v){v=(v||'').trim();return v===''?null:parseFloat(v)}
+function upd(){var a=g(document.getElementById('allp').value),pp={};document.querySelectorAll('.pp').forEach(function(i){pp[i.name.slice(3)]=g(i.value)});
+document.querySelectorAll('.plr').forEach(function(tr){var b=parseFloat(tr.dataset.base),f=g(tr.querySelector('.pfx').value),p=pp[tr.dataset.p],n=b;
+if(f!==null){n=b+f}else if(p!==null&&p!==undefined){n=b*(1+p/100)}else if(a!==null){n=b*(1+a/100)}
+tr.querySelector('.np').textContent=cur+(Math.round(n*100)/100)})}
+document.getElementById('pf').addEventListener('input',upd);upd()})()</script>
+
+<div class=card><h3>{{ic('history',22)}} Latest purchases</h3>
+{% if keys %}<div class=tw><table>{% for k in keys %}<tr><td>{{k.created|dt}}</td><td>{{k.product_name}} {{k.plan_name}}</td><td><b>{{k.price|cur}}</b></td></tr>{% endfor %}</table></div>
+{% else %}<div class=mu>No purchases yet.</div>{% endif %}</div>
+<div class=card><h3>{{ic('dollar',22)}} Money history</h3>
+{% if log %}<div class=tw><table>{% for l in log %}<tr><td>{{l.ts|dt}}</td><td>{% if l.kind=='create' %}Account created, first balance{% elif l.kind=='add' %}You added balance{% elif l.kind=='take' %}You took balance back{% else %}Your profit{% if l.note %} &middot; {{l.note}}{% endif %}{% endif %}</td>
+<td><b style="color:{{'#fb7185' if l.kind in ('create','add') else '#34d399'}}">{{'-' if l.kind in ('create','add') else '+'}}{{l.amount|cur}}</b> <span class=mu>your balance</span></td></tr>{% endfor %}</table></div>
+{% else %}<div class=mu>Nothing yet.</div>{% endif %}</div>{% endblock %}"""
+
+T["admin_branding.html"] = T["admin_branding.html"].replace("<h2>{{ic('image',24)}} Logo &amp; Theme</h2>", """<div class=card><h3>{{ic('user',20)}} Sub-reseller system</h3>
+<p class=mu>Resellers can create their own resellers. Creating one costs the fee below (taken from the reseller's balance and given to the new account).</p>
+<form method=post><input type=hidden name=action value=subsys>
+<label class=mu style="display:flex;gap:8px;align-items:center"><input type=checkbox name=sub_on value=1 {{'checked' if sub_enabled}} style="width:auto"> System ON (resellers see "My Resellers")</label>
+<div style="margin-top:10px">Creation fee ({{CURRENCY}}): <input name=sub_fee value="{{sub_fee_v}}" type=number step=any min=0 style="width:120px"></div>
+<button class=g style="margin-top:12px">{{ic('save')}} Save</button></form></div>
+<h2>{{ic('image',24)}} Logo &amp; Theme</h2>""", 1)
+assert "Sub-reseller system" in T["admin_branding.html"]
+
+# ---- v18.12: full admin control page for the sub-reseller system
+_i = T["admin_branding.html"].index("<div class=card><h3>{{ic('user',20)}} Sub-reseller system</h3>")
+_j = T["admin_branding.html"].index("<h2>{{ic('image',24)}} Logo &amp; Theme</h2>")
+T["admin_branding.html"] = T["admin_branding.html"][:_i] + T["admin_branding.html"][_j:]
+T["abase.html"] = T["abase.html"].replace("""<a href="/admin/users" class="{{'on' if page=='users'}}">Users</a>""",
+ """<a href="/admin/users" class="{{'on' if page=='users'}}">Users</a><a href="/admin/subs" class="{{'on' if page=='subs'}}">Sub-Resellers</a>""", 1)
+assert "/admin/subs" in T["abase.html"]
+
+T["admin_subs.html"] = """{% extends 'abase.html' %}{% block c %}<h2>Sub-Resellers</h2>
+<p class=mu>Control the system where resellers create resellers of their own.</p>
+<div class=grid><div class=stat><small class=mu>SYSTEM</small><b style="color:{{'#34d399' if on else '#fb7185'}}">{{'ON' if on else 'OFF'}}</b></div>
+<div class=stat><small class=mu>SUB-RESELLERS</small><b>{{tot.n}}</b></div>
+<div class=stat><small class=mu>FEES PAID IN</small><b>{{tot.fees|cur}}</b></div>
+<div class=stat><small class=mu>PARENTS' PROFIT</small><b>{{tot.margin|cur}}</b></div></div>
+
+<form class=card method=post><input type=hidden name=action value=system><h3>Settings</h3>
+<label style="display:flex;gap:10px;align-items:center;margin:8px 0"><input type=checkbox name=sub_on value=1 {{'checked' if on}} style="width:auto;transform:scale(1.25)">
+<b>System ON</b> <span class=mu>(OFF: nobody sees "My Resellers" or "Create Reseller", and nobody can create or manage sub-resellers. Existing sub-resellers keep working.)</span></label>
+<div style="display:flex;gap:14px;flex-wrap:wrap;margin:12px 0">
+<label>Creation fee ({{CURRENCY}})<br><input name=sub_fee type=number step=any min=0 max=100000 value="{{fee}}" style="width:160px"><div class=hint>Taken from the reseller's balance and given to the new account as its first balance. 0 = free.</div></label>
+<label>Max sub-resellers per reseller<br><input name=sub_max type=number min=0 max=10000 value="{{mx}}" style="width:160px"><div class=hint>0 = no limit.</div></label></div>
+<label>Who can create?<br><select name=sub_default><option value=all {{'selected' if dflt}}>Every reseller (you can still block some below)</option><option value=none {{'selected' if not dflt}}>Nobody, only resellers I allow below</option></select></label>
+<div style="margin-top:14px"><button class=g>Save settings</button></div></form>
+
+<form class=row method=get action="/admin/subs" style="margin:10px 0"><input name=q value="{{sq}}" placeholder="Search reseller or sub-reseller" style="flex:1;min-width:150px"><button>Search</button></form>
+
+<div class="card tw"><h3>Who can create resellers</h3>
+<table><tr><th>Reseller</th><th>Subs</th><th>Permission</th><th>Own fee ({{CURRENCY}})</th><th></th></tr>
+{% for x in parents %}<tr><td><a href="/admin/reseller/{{x.id}}"><b>{{x.username}}</b></a></td><td>{{x.subs}}</td>
+<td><select name=perm form="pf{{x.id}}"><option value=default {{'selected' if x.sub_perm==0}}>Default ({{'allowed' if dflt else 'blocked'}})</option><option value=allow {{'selected' if x.sub_perm==1}}>Always allow</option><option value=block {{'selected' if x.sub_perm==-1}}>Block</option></select></td>
+<td><input name=fee form="pf{{x.id}}" type=number step=any min=0 max=100000 value="{{'' if x.sub_fee_c<0 else x.sub_fee_c|money}}" placeholder="default ({{fee}})" style="width:130px"></td>
+<td><form id="pf{{x.id}}" method=post><input type=hidden name=action value=perm><input type=hidden name=rid value="{{x.id}}"><input type=hidden name=q value="{{sq}}"><button>Save</button></form></td></tr>
+{% else %}<tr><td class=mu>No resellers found.</td></tr>{% endfor %}</table></div>
+
+<div class="card tw"><h3>All sub-resellers ({{kids|length}})</h3>
+<table><tr><th>Sub-reseller</th><th>Created by</th><th>Balance</th><th>Keys</th><th>Parent's profit</th><th>Status</th><th></th></tr>
+{% for x in kids %}<tr><td><b>{{x.username}}</b></td><td>{{x.pname}}</td><td>{{x.balance|cur}}</td><td>{{x.kc}}</td><td>{{x.earned|cur}}</td>
+<td>{% if not x.active %}<span class="pill e">Banned by you</span>{% elif x.sub_ban %}<span class="pill e">Banned by parent</span>{% else %}<span class="pill a">Active</span>{% endif %}</td>
+<td style="white-space:nowrap"><a class="pill c" href="/admin/reseller/{{x.id}}">Open</a>
+<form method=post action="/admin/account/{{x.id}}/{{'unban' if not x.active else 'ban'}}" style="display:inline"><input type=hidden name=next value="/admin/subs"><button class=o style="padding:3px 10px">{{'Unban' if not x.active else 'Ban'}}</button></form></td></tr>
+{% else %}<tr><td class=mu>None yet.</td></tr>{% endfor %}</table></div>{% endblock %}"""
+
 TEMPLATES = T

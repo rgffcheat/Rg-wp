@@ -312,6 +312,11 @@ def init_db():
     CREATE TABLE IF NOT EXISTS otps(reseller_id INTEGER PRIMARY KEY, h TEXT NOT NULL, exp INTEGER NOT NULL,
       tries INTEGER NOT NULL DEFAULT 0, sent INTEGER NOT NULL);
     CREATE TABLE IF NOT EXISTS tg_seen(chat_id TEXT PRIMARY KEY, name TEXT, username TEXT, ts INTEGER NOT NULL);
+    CREATE TABLE IF NOT EXISTS sub_markup(child_id INTEGER NOT NULL, scope TEXT NOT NULL, ref_id INTEGER NOT NULL DEFAULT 0,
+      kind TEXT NOT NULL, val REAL NOT NULL, PRIMARY KEY(child_id, scope, ref_id));
+    CREATE TABLE IF NOT EXISTS sub_hidden(child_id INTEGER NOT NULL, product_id INTEGER NOT NULL, PRIMARY KEY(child_id, product_id));
+    CREATE TABLE IF NOT EXISTS sub_log(id INTEGER PRIMARY KEY, parent_id INTEGER NOT NULL, child_id INTEGER NOT NULL,
+      kind TEXT NOT NULL, amount REAL NOT NULL, note TEXT DEFAULT '', ts INTEGER NOT NULL);
     """)
     cols = [r[1] for r in c.execute("PRAGMA table_info(plans)")]
     for col, ddl in (("mode", "TEXT DEFAULT 'random'"), ("ext_url", "TEXT DEFAULT ''"),
@@ -347,12 +352,21 @@ def init_db():
             c.execute(_ix)
         except sqlite3.Error:
             pass
+    for _ix in ("CREATE INDEX IF NOT EXISTS ix_res_parent ON resellers(parent_id)",
+                "CREATE INDEX IF NOT EXISTS ix_sublog_parent ON sub_log(parent_id, id)",
+                "CREATE INDEX IF NOT EXISTS ix_sublog_child ON sub_log(child_id, id)"):
+        try:
+            c.execute(_ix)
+        except sqlite3.Error:
+            pass
     c.execute("UPDATE products SET src_name=name WHERE src_name='' OR src_name IS NULL")   # remembers the ORIGINAL (provider) name
     rcols = [r[1] for r in c.execute("PRAGMA table_info(resellers)")]
     for col, ddl in (("theme", "TEXT DEFAULT ''"), ("tg_chat", "TEXT DEFAULT ''"),
                      ("otp_on", "INTEGER NOT NULL DEFAULT 1"), ("notify", "INTEGER NOT NULL DEFAULT 1"),
                      ("low_bal", "REAL NOT NULL DEFAULT 50"), ("tg_alert", "INTEGER NOT NULL DEFAULT 0"), ("role", "TEXT NOT NULL DEFAULT 'reseller'"),
-                     ("deleted", "INTEGER NOT NULL DEFAULT 0"), ("deleted_at", "INTEGER NOT NULL DEFAULT 0")):
+                     ("deleted", "INTEGER NOT NULL DEFAULT 0"), ("deleted_at", "INTEGER NOT NULL DEFAULT 0"),
+                     ("parent_id", "INTEGER NOT NULL DEFAULT 0"), ("sub_ban", "INTEGER NOT NULL DEFAULT 0"),
+                     ("sub_perm", "INTEGER NOT NULL DEFAULT 0"), ("sub_fee_c", "REAL NOT NULL DEFAULT -1")):
         if col not in rcols:
             c.execute("ALTER TABLE resellers ADD COLUMN %s %s" % (col, ddl))
     c.commit()
@@ -440,10 +454,37 @@ def role_of(rid):
     return (r["role"] if r else "reseller") or "reseller"
 
 
+def parent_price(pid, plan_id, plan_price, c=None):
+    """What a reseller pays for a plan: his custom price, else the normal reseller price."""
+    sql, args = "SELECT price FROM custom_prices WHERE reseller_id=? AND plan_id=?", (pid, plan_id)
+    cp = c.execute(sql, args).fetchone() if c is not None else q(sql, args, one=True)
+    return cp["price"] if cp else plan_price
+
+
+def sub_rules(cid, c=None):
+    sql = "SELECT scope, ref_id, kind, val FROM sub_markup WHERE child_id=?"
+    rows = c.execute(sql, (cid,)).fetchall() if c is not None else q(sql, (cid,))
+    return {(r["scope"], r["ref_id"]): (r["kind"], r["val"]) for r in rows}
+
+
+def sub_apply(base, rules, plan_id, product_id):
+    """Price a parent charges his sub-reseller: plan rule (+Rs) beats product rule (+%) beats the 'all products' rule (+%)."""
+    rule = rules.get(("plan", plan_id)) or rules.get(("product", product_id)) or rules.get(("all", 0))
+    if not rule or rule[1] <= 0:
+        return round(float(base), 2)
+    kind, val = rule
+    return round(float(base) * (1 + val / 100.0) if kind == "pct" else float(base) + val, 2)
+
+
 def price_for(rid, plan):
-    """(price, custom?)  USER accounts always pay the user price; resellers pay custom price or reseller price."""
+    """(price, custom?)  USER accounts always pay the user price; sub-resellers pay their parent's price + markup;
+    resellers pay custom price or reseller price."""
     if role_of(rid) == "user":
         return (user_price_of(plan), False)
+    rr = q("SELECT parent_id FROM resellers WHERE id=?", (rid,), one=True)
+    if rr and rr["parent_id"]:
+        base = parent_price(rr["parent_id"], plan["id"], plan["price"])
+        return (sub_apply(base, sub_rules(rid), plan["id"], plan["product_id"]), False)
     cp = q("SELECT price FROM custom_prices WHERE reseller_id=? AND plan_id=?", (rid, plan["id"]), one=True)
     return (cp["price"], True) if cp else (plan["price"], False)
 
@@ -1020,11 +1061,17 @@ def catalog(rid):
     user = role_of(rid) == "user"
     en = {"tahir": api_enabled("tahir"), "vsh": api_enabled("vsh")}
     stock = {r[0]: r[1] for r in q("SELECT plan_id, COUNT(*) FROM stock WHERE used=0 GROUP BY plan_id")}
-    custom = {} if user else {r[0]: r[1] for r in q("SELECT plan_id, price FROM custom_prices WHERE reseller_id=?", (rid,))}
+    me_ = q("SELECT parent_id FROM resellers WHERE id=?", (rid,), one=True)
+    par = int(me_["parent_id"] or 0) if (me_ and not user) else 0          # sub-reseller: price = parent's price + his markup
+    custom = {} if user else {r[0]: r[1] for r in q("SELECT plan_id, price FROM custom_prices WHERE reseller_id=?", (par or rid,))}
+    rules = sub_rules(rid) if par else {}
+    sub_hid = {r[0] for r in q("SELECT product_id FROM sub_hidden WHERE child_id=?", (rid,))} if par else set()
     by_prod = {}
     for pl in q("SELECT * FROM plans ORDER BY (CASE WHEN hours>0 THEN hours*3600 ELSE days*86400 END), id"):
         by_prod.setdefault(pl["product_id"], []).append(pl)
     for p in q("SELECT * FROM products WHERE COALESCE(hidden,0)=0 ORDER BY (CASE WHEN pos>0 THEN pos ELSE id END), id"):
+        if p["id"] in sub_hid:
+            continue
         plans = []
         for pl in by_prod.get(p["id"], []):
             src = (pl["prov_src"] or "").lower()
@@ -1032,6 +1079,8 @@ def catalog(rid):
                 continue
             if user:
                 price, cst = user_price_of(pl), False
+            elif par:
+                price, cst = sub_apply(custom.get(pl["id"], pl["price"]), rules, pl["id"], p["id"]), False
             elif pl["id"] in custom:
                 price, cst = custom[pl["id"]], True
             else:
@@ -1079,6 +1128,29 @@ def fetch_external(pl):
     return str(val)
 
 
+def credit_margin(c, parent_id, child_id, margin, note):
+    """The extra amount a sub-reseller paid on top of his parent's price goes to the parent (after the key exists)."""
+    if parent_id and margin > 0:
+        c.execute("UPDATE resellers SET balance=balance+? WHERE id=?", (margin, parent_id))
+        c.execute("INSERT INTO sub_log(parent_id,child_id,kind,amount,note,ts) VALUES(?,?,?,?,?,?)",
+                  (parent_id, child_id, "margin", margin, note[:80], int(time.time())))
+
+
+def acct_blocked(r, c=None):
+    """True when a sub-reseller was banned by his parent, or his parent's own account is banned / deleted."""
+    try:
+        if int(r["sub_ban"] or 0):
+            return True
+        pid = int(r["parent_id"] or 0)
+    except (KeyError, IndexError, TypeError, ValueError):
+        return False
+    if not pid:
+        return False
+    sql = "SELECT active, deleted FROM resellers WHERE id=?"
+    p = c.execute(sql, (pid,)).fetchone() if c is not None else q(sql, (pid,), one=True)
+    return (not p) or (not p["active"]) or bool(p["deleted"])
+
+
 def buy(rid, plan_id, via="panel"):
     c = sqlite3.connect(DB, timeout=20, isolation_level=None)
     c.row_factory = sqlite3.Row
@@ -1088,7 +1160,7 @@ def buy(rid, plan_id, via="panel"):
         pl = c.execute("SELECT pl.*, pr.name pname, COALESCE(pr.hidden,0) product_hidden "
                        "FROM plans pl JOIN products pr ON pr.id=pl.product_id WHERE pl.id=?",
                        (plan_id,)).fetchone()
-        if not r or not r["active"]:
+        if not r or not r["active"] or acct_blocked(r, c):
             raise ValueError("Account disabled")
         if not pl:
             raise ValueError("Plan not found")
@@ -1096,8 +1168,16 @@ def buy(rid, plan_id, via="panel"):
         # hold an old/cached plan_id after the product has been hidden.
         if int(pl["product_hidden"] or 0):
             raise ValueError("This product is hidden by the administrator and cannot be purchased.")
+        parent_id, margin = 0, 0.0
         if (r["role"] or "reseller") == "user":
             price = user_price_of(pl)
+        elif int(r["parent_id"] or 0):                       # sub-reseller: parent's price + the markup his parent set
+            parent_id = int(r["parent_id"])
+            if c.execute("SELECT 1 FROM sub_hidden WHERE child_id=? AND product_id=?", (rid, pl["product_id"])).fetchone():
+                raise ValueError("This product is not available for your account.")
+            base = parent_price(parent_id, plan_id, pl["price"], c)
+            price = sub_apply(base, sub_rules(rid, c), plan_id, pl["product_id"])
+            margin = round(price - base, 2)
         else:
             cp = c.execute("SELECT price FROM custom_prices WHERE reseller_id=? AND plan_id=?", (rid, plan_id)).fetchone()
             price = cp["price"] if cp else pl["price"]
@@ -1127,6 +1207,7 @@ def buy(rid, plan_id, via="panel"):
         if key:
             c.execute("INSERT INTO license_keys(reseller_id,product_name,plan_name,key,price,created,expires,via) "
                       "VALUES(?,?,?,?,?,?,?,?)", (rid, pl["pname"], pl["name"], key, price, now, exp, via))
+            credit_margin(c, parent_id, rid, margin, "%s %s" % (pl["pname"], pl["name"]))
         c.execute("COMMIT")
     except Exception:
         try:
@@ -1154,6 +1235,7 @@ def buy(rid, plan_id, via="panel"):
             raise ValueError("Provider error, balance refunded: %s" % str(e)[:120])
         c.execute("INSERT INTO license_keys(reseller_id,product_name,plan_name,key,price,created,expires,via) "
                   "VALUES(?,?,?,?,?,?,?,?)", (rid, pl["pname"], pl["name"], key, price, now, exp, via))
+        credit_margin(c, parent_id, rid, margin, "%s %s" % (pl["pname"], pl["name"]))
     c.close()
     bal = q("SELECT balance FROM resellers WHERE id=?", (rid,), one=True)["balance"]
     try:
@@ -1717,7 +1799,7 @@ def reseller_required(f):
         if not session.get("rid"):
             return redirect("/login")
         r = q("SELECT * FROM resellers WHERE id=?", (session["rid"],), one=True)
-        if not r or not r["active"] or r["deleted"]:
+        if not r or not r["active"] or r["deleted"] or acct_blocked(r):
             session.clear()
             return redirect("/login")
         if session.get("pwh") and session["pwh"] != pw_fp(r):     # password was changed elsewhere
@@ -2551,8 +2633,9 @@ def do_login():
             return out(redirect(admin_next_step(fresh=True, dev=dev)))
         for r in q("SELECT * FROM resellers WHERE lower(username)=lower(?) AND deleted=0", (u,)):
             if check_password_hash(r["pw"], raw) or (pw != raw and check_password_hash(r["pw"], pw)):
-                if not r["active"]:
-                    flash("Your account is disabled. Please contact admin.", "err")
+                if not r["active"] or acct_blocked(r):
+                    flash("Your account is disabled. Please contact admin." if not r["parent_id"] else
+                          "Your account is disabled. Please contact the person who gave you this account.", "err")
                     break
                 if r["role"] == "user":                    # USER: username + password only (no device check, no code)
                     session.clear()
@@ -2796,6 +2879,303 @@ def settings():
             flash("Password changed. Other logged-in browsers were logged out." + extra, "ok")
         return redirect("/settings")
     return render_template("settings.html", r=r, page="settings")
+
+
+# ---------------------------------------------------------------- v18.10: SUB-RESELLERS
+# A full reseller can create his own resellers (costs sub_fee, default Rs 300, which becomes the new account's first balance),
+# move balance to / from them, ban them, hide products and add his own markup (% per product or Rs per plan).
+# One level only: a sub-reseller cannot create resellers himself.
+def sub_on():
+    return get_setting("sub_on", "1") != "0"
+
+
+def sub_fee(r=None):
+    """Creation fee: this reseller's own fee when the admin set one for him, else the global fee (default Rs 300; 0 = free)."""
+    try:
+        if r is not None and r["sub_fee_c"] is not None and float(r["sub_fee_c"]) >= 0:
+            return float(r["sub_fee_c"])
+    except (KeyError, IndexError, TypeError, ValueError):
+        pass
+    return max(num(get_setting("sub_fee", "300"), 300.0), 0.0)
+
+
+def sub_max():
+    """Most sub-resellers one reseller may have (0 = no limit)."""
+    return max(int(num(get_setting("sub_max", "0"), 0)), 0)
+
+
+def sub_default_all():
+    return get_setting("sub_default", "all") != "none"
+
+
+def sub_allowed(r):
+    """Admin master switch ON, a full reseller (not a sub-reseller himself), and permitted:
+    perm 1 = always, perm -1 = never, perm 0 = follow the default (all resellers / none)."""
+    try:
+        if not sub_on() or (r["role"] or "reseller") == "user" or int(r["parent_id"] or 0) != 0:
+            return False
+        perm = int(r["sub_perm"] or 0)
+    except (KeyError, IndexError, TypeError, ValueError):
+        return False
+    return perm == 1 or (perm == 0 and sub_default_all())
+
+
+app.jinja_env.globals["sub_allowed"] = sub_allowed
+
+
+def sub_log_add(c, parent_id, child_id, kind, amount, note=""):
+    c.execute("INSERT INTO sub_log(parent_id,child_id,kind,amount,note,ts) VALUES(?,?,?,?,?,?)",
+              (parent_id, child_id, kind, amount, note[:80], int(time.time())))
+
+
+def sub_transfer(parent_id, child_id, amt, direction):
+    """direction 'add': parent -> child.  'take': child -> parent.  Atomic.  Returns False when the sender has too little."""
+    c = sqlite3.connect(DB, timeout=20, isolation_level=None)
+    c.row_factory = sqlite3.Row
+    try:
+        c.execute("BEGIN IMMEDIATE")
+        src, dst = (parent_id, child_id) if direction == "add" else (child_id, parent_id)
+        bal = c.execute("SELECT balance FROM resellers WHERE id=?", (src,)).fetchone()["balance"]
+        if bal + 1e-9 < amt:
+            c.execute("ROLLBACK")
+            return False
+        c.execute("UPDATE resellers SET balance=balance-? WHERE id=?", (amt, src))
+        c.execute("UPDATE resellers SET balance=balance+? WHERE id=?", (amt, dst))
+        sub_log_add(c, parent_id, child_id, direction, amt)
+        c.execute("COMMIT")
+        return True
+    except Exception:
+        try:
+            c.execute("ROLLBACK")
+        except Exception:
+            pass
+        raise
+    finally:
+        c.close()
+
+
+def sub_gate():
+    """(me, None) for a reseller who may use the system, else (None, redirect)."""
+    me = request.r
+    if not sub_allowed(me):
+        return None, redirect("/dashboard")
+    return me, None
+
+
+@app.route("/sub")
+@reseller_only
+def sub_home():
+    me, bad = sub_gate()
+    if bad:
+        return bad
+    rows = q("SELECT c.*, (SELECT COUNT(*) FROM license_keys k WHERE k.reseller_id=c.id) kc, "
+             "(SELECT COALESCE(SUM(amount),0) FROM sub_log l WHERE l.child_id=c.id AND l.kind='margin') earned "
+             "FROM resellers c WHERE c.parent_id=? AND c.deleted=0 ORDER BY c.id DESC", (me["id"],))
+    earned = q("SELECT COALESCE(SUM(amount),0) FROM sub_log WHERE parent_id=? AND kind='margin'", (me["id"],), one=True)[0]
+    return render_template("sub_home.html", r=me, rows=rows, fee=sub_fee(me), earned=earned, mx=sub_max(), page="sub")
+
+
+@app.route("/sub/create", methods=["POST"])
+@reseller_only
+def sub_create():
+    me, bad = sub_gate()
+    if bad:
+        return bad
+    u, p = request.form.get("username", "").strip(), request.form.get("password", "").strip()
+    fee = sub_fee(me)
+    mx = sub_max()
+    if mx and q("SELECT COUNT(*) FROM resellers WHERE parent_id=? AND deleted=0", (me["id"],), one=True)[0] >= mx:
+        flash("You can have at most %d resellers." % mx, "err")
+    elif not re.fullmatch(r"[A-Za-z0-9_.-]{3,32}", u):
+        flash("Username must be 3-32 characters: letters, numbers, dot, dash or underscore", "err")
+    elif len(p) < 6 or len(p) > 64:
+        flash("Password must be at least 6 characters", "err")
+    elif same(u.upper(), ADMIN_USER.upper()):
+        flash("This username is reserved", "err")
+    else:
+        c = sqlite3.connect(DB, timeout=20, isolation_level=None)
+        c.row_factory = sqlite3.Row
+        cid = None
+        try:
+            c.execute("BEGIN IMMEDIATE")
+            bal = c.execute("SELECT balance FROM resellers WHERE id=?", (me["id"],)).fetchone()["balance"]
+            if c.execute("SELECT 1 FROM resellers WHERE lower(username)=lower(?)", (u,)).fetchone():
+                c.execute("ROLLBACK")
+                flash("Username already exists. Choose another one.", "err")
+            elif bal + 1e-9 < fee:
+                c.execute("ROLLBACK")
+                flash("You need at least %s in your balance to create a reseller. Add balance first." % money_txt(fee), "err")
+            else:
+                c.execute("UPDATE resellers SET balance=balance-? WHERE id=?", (fee, me["id"]))
+                cur = c.execute("INSERT INTO resellers(username,pw,balance,api_key,created,role,otp_on,parent_id) VALUES(?,?,?,?,?,?,?,?)",
+                                (u, generate_password_hash(p), fee, new_api_key(), int(time.time()), "reseller", 0, me["id"]))
+                cid = cur.lastrowid
+                sub_log_add(c, me["id"], cid, "create", fee, "Account created")
+                c.execute("COMMIT")
+        except Exception:
+            try:
+                c.execute("ROLLBACK")
+            except Exception:
+                pass
+            flash("Could not create the account. Try again.", "err")
+            cid = None
+        finally:
+            c.close()
+        if cid:
+            flash("Reseller created. Username: %s  Password: %s  (%s was taken from your balance and added to this account). "
+                  "Save the password now." % (u, p, money_txt(fee)), "ok")
+            return redirect("/sub/%d" % cid)
+    return redirect("/sub")
+
+
+def _pct(v, hi=1000.0):
+    """'' -> None (no rule); a number 0..hi -> float; anything else -> False."""
+    v = (v or "").strip().replace(",", ".")
+    if v == "":
+        return None
+    try:
+        x = float(v)
+    except ValueError:
+        return False
+    return round(x, 2) if 0 <= x <= hi else False
+
+
+@app.route("/sub/<int:cid>", methods=["GET", "POST"])
+@reseller_only
+def sub_manage(cid):
+    me, bad = sub_gate()
+    if bad:
+        return bad
+    ch = q("SELECT * FROM resellers WHERE id=? AND parent_id=? AND deleted=0", (cid, me["id"]), one=True) or abort(404)
+    cat = catalog(me["id"])                                   # exactly what the parent himself can sell, at his own prices
+    if request.method == "POST":
+        f = request.form
+        a = f.get("action", "")
+        if a in ("add", "take"):
+            amt = round(num(f.get("amount")), 2)
+            if amt <= 0 or amt > 10000000:
+                flash("Enter a valid amount", "err")
+            elif sub_transfer(me["id"], cid, amt, a):
+                flash(("Added %s to %s. It was taken from your balance." if a == "add" else
+                       "Took %s back from %s. It is in your balance now.") % (money_txt(amt), ch["username"]), "ok")
+            else:
+                flash("Not enough balance in %s account." % ("your" if a == "add" else ch["username"] + "'s"), "err")
+        elif a in ("ban", "unban"):
+            q("UPDATE resellers SET sub_ban=? WHERE id=?", (1 if a == "ban" else 0, cid), commit=True)
+            flash("%s is %s" % (ch["username"], "BANNED (cannot login, API stops)" if a == "ban" else "unbanned"), "ok")
+        elif a == "password":
+            p = f.get("password", "").strip()
+            if len(p) < 6 or len(p) > 64:
+                flash("Password must be at least 6 characters", "err")
+            else:
+                q("UPDATE resellers SET pw=? WHERE id=?", (generate_password_hash(p), cid), commit=True)
+                flash("New password saved: %s" % p, "ok")
+        elif a == "products":
+            rules, err = [], False
+            v = _pct(f.get("all_pct"))
+            if v is False:
+                err = True
+            elif v is not None:
+                rules.append(("all", 0, "pct", v))
+            for p_ in cat:
+                v = _pct(f.get("pp_%d" % p_["id"]))
+                if v is False:
+                    err = True
+                elif v is not None:
+                    rules.append(("product", p_["id"], "pct", v))
+                for pl in p_["plans"]:
+                    v = _pct(f.get("pf_%d" % pl["id"]), 100000.0)
+                    if v is False:
+                        err = True
+                    elif v is not None:
+                        rules.append(("plan", pl["id"], "flat", v))
+            if err:
+                flash("Prices not saved: use only positive numbers (percent up to 1000, rupees up to 100000)", "err")
+            else:
+                c = db()
+                try:
+                    c.execute("DELETE FROM sub_markup WHERE child_id=?", (cid,))
+                    c.executemany("INSERT INTO sub_markup(child_id,scope,ref_id,kind,val) VALUES(?,?,?,?,?)",
+                                  [(cid,) + x for x in rules])
+                    for p_ in cat:
+                        c.execute("DELETE FROM sub_hidden WHERE child_id=? AND product_id=?", (cid, p_["id"]))
+                        if not f.get("vis_%d" % p_["id"]):
+                            c.execute("INSERT INTO sub_hidden(child_id,product_id) VALUES(?,?)", (cid, p_["id"]))
+                    c.commit()
+                finally:
+                    c.close()
+                flash("Products and prices saved for %s" % ch["username"], "ok")
+        return redirect("/sub/%d" % cid)
+    rules = sub_rules(cid)
+    hid = {r[0] for r in q("SELECT product_id FROM sub_hidden WHERE child_id=?", (cid,))}
+    view = []
+    for p_ in cat:
+        pr = rules.get(("product", p_["id"]))
+        plans = []
+        for pl in p_["plans"]:
+            fr = rules.get(("plan", pl["id"]))
+            plans.append(dict(id=pl["id"], name=pl["name"], base=pl["price"], flat=("" if not fr else money_plain(fr[1])),
+                              price=sub_apply(pl["price"], rules, pl["id"], p_["id"])))
+        view.append(dict(id=p_["id"], name=p_["name"], visible=p_["id"] not in hid, pct=("" if not pr else money_plain(pr[1])), plans=plans))
+    ar = rules.get(("all", 0))
+    st = q("SELECT COUNT(*) n, COALESCE(SUM(price),0) spent FROM license_keys WHERE reseller_id=?", (cid,), one=True)
+    earned = q("SELECT COALESCE(SUM(amount),0) FROM sub_log WHERE child_id=? AND kind='margin'", (cid,), one=True)[0]
+    keys = q("SELECT * FROM license_keys WHERE reseller_id=? ORDER BY id DESC LIMIT 20", (cid,))
+    log = q("SELECT * FROM sub_log WHERE child_id=? ORDER BY id DESC LIMIT 40", (cid,))
+    return render_template("sub_manage.html", r=me, ch=ch, view=view, all_pct=("" if not ar else money_plain(ar[1])), st=st,
+                           earned=earned, keys=keys, log=log, page="sub")
+
+
+def money_plain(v):
+    return ("%.2f" % float(v)).rstrip("0").rstrip(".")
+
+
+@app.route("/admin/subs", methods=["GET", "POST"])
+@admin_required
+def admin_subs():
+    """Admin control centre of the sub-reseller system: ON/OFF, creation fee, limit, who may create, every sub-account."""
+    if request.method == "POST":
+        f = request.form
+        a = f.get("action", "")
+        if a == "system":
+            fee, mx = num(f.get("sub_fee"), -1), num(f.get("sub_max"), -1)
+            if not (0 <= fee <= 100000) or not (0 <= mx <= 10000):
+                flash("Fee must be 0-100000 and the limit 0-10000", "err")
+            else:
+                set_setting("sub_on", "1" if f.get("sub_on") else "0")
+                set_setting("sub_fee", money_plain(fee))
+                set_setting("sub_max", str(int(mx)))
+                set_setting("sub_default", "all" if f.get("sub_default") == "all" else "none")
+                flash("Saved. The system is now %s. Creation fee: %s." % ("ON" if f.get("sub_on") else "OFF", money_txt(fee) if fee else "FREE"), "ok")
+        elif a == "perm":
+            rid = int(num(f.get("rid")))
+            perm = {"allow": 1, "block": -1}.get(f.get("perm"), 0)
+            fv = (f.get("fee") or "").strip()
+            fee_c = -1.0 if fv == "" else num(fv, -2)
+            if fee_c < -1 or fee_c > 100000:
+                flash("Fee must be 0-100000 (leave empty to use the default fee)", "err")
+            elif not q("SELECT 1 FROM resellers WHERE id=? AND role!='user' AND parent_id=0", (rid,), one=True):
+                flash("Reseller not found", "err")
+            else:
+                q("UPDATE resellers SET sub_perm=?, sub_fee_c=? WHERE id=?", (perm, fee_c, rid), commit=True)
+                flash("Saved for this reseller", "ok")
+        return redirect("/admin/subs" + ("?q=" + request.form.get("q", "") if request.form.get("q") else ""))
+    sq = request.args.get("q", "").strip().lower()
+    args = ["%" + sq + "%"] if sq else []
+    parents = q("SELECT r.*, (SELECT COUNT(*) FROM resellers c WHERE c.parent_id=r.id AND c.deleted=0) subs FROM resellers r "
+                "WHERE r.role!='user' AND r.parent_id=0 AND r.deleted=0 " + ("AND lower(r.username) LIKE ? " if sq else "") +
+                "ORDER BY subs DESC, r.id DESC LIMIT 300", args)
+    kids = q("SELECT c.*, p.username pname, (SELECT COUNT(*) FROM license_keys k WHERE k.reseller_id=c.id) kc, "
+             "(SELECT COALESCE(SUM(amount),0) FROM sub_log l WHERE l.child_id=c.id AND l.kind='margin') earned "
+             "FROM resellers c JOIN resellers p ON p.id=c.parent_id WHERE c.parent_id>0 AND c.deleted=0 " +
+             ("AND (lower(c.username) LIKE ? OR lower(p.username) LIKE ?) " if sq else "") + "ORDER BY c.id DESC LIMIT 300",
+             args * 2 if sq else [])
+    tot = q("SELECT (SELECT COUNT(*) FROM resellers WHERE parent_id>0 AND deleted=0) n, "
+            "(SELECT COALESCE(SUM(amount),0) FROM sub_log WHERE kind='create') fees, "
+            "(SELECT COALESCE(SUM(amount),0) FROM sub_log WHERE kind='margin') margin, "
+            "(SELECT COALESCE(SUM(balance),0) FROM resellers WHERE parent_id>0 AND deleted=0) bal", one=True)
+    return render_template("admin_subs.html", on=sub_on(), fee=money_plain(sub_fee()), mx=sub_max(), dflt=sub_default_all(),
+                           parents=parents, kids=kids, tot=tot, sq=sq, page="subs")
 
 
 @app.route("/security", methods=["GET", "POST"])
@@ -3116,7 +3496,7 @@ def api_token():
 def api_auth():
     k = api_token()
     r = q("SELECT * FROM resellers WHERE api_key=?", (k,), one=True) if k else None
-    if not r or not r["active"] or r["deleted"]:          # API works for resellers and users
+    if not r or not r["active"] or r["deleted"] or acct_blocked(r):          # API works for resellers and users
         return None
     return r
 
@@ -4633,7 +5013,7 @@ def admin_branding():
 # ---------------------------------------------------------------- admin: backup / restore
 RESTORE_KEEP = ("tg_token", "tg_admin", "adm_linked", "tg_link_required")
 BACKUP_TABLES = ["products", "plans", "resellers", "custom_prices", "license_keys", "stock", "settings",
-                 "topups", "broadcasts", "broadcast_reads", "devices"]      # music has its OWN backup (below)
+                 "topups", "broadcasts", "broadcast_reads", "devices", "sub_markup", "sub_hidden", "sub_log"]      # music has its OWN backup (below)
 
 
 @app.route("/admin/backup")
@@ -5534,7 +5914,7 @@ def admin_feedback():
     return render_template("admin_feedback.html", v=v, page="feedback", slots=FB_SLOTS, det=fb_detected(), me=me, target=_fb_target_text())
 
 
-# ---- v10.11: BOT MAKE (resellers create their own bot from the website) -> botmake.py
+# ---- v19: BOT MAKE (resellers BUY a bot plan with the wallet and get their own RG bot + admin panel) -> botmake.py + rgbot/
 import botmake  # noqa: E402
 
 
@@ -5543,11 +5923,49 @@ def _bm_notify_admin(text):
         bot.send(tg_admin(), text, what="new reseller bot")
 
 
-botmake.setup(app, data_dir=DATA_DIR, q=q, get_setting=get_setting, set_setting=set_setting,
+BM_OWNER_DEFAULT = "8440040652"        # Telegram ID that gets every bot alert + the hourly backup (changeable: Admin > Bots)
+
+
+def _bm_owner_chat():
+    return re.sub(r"\D", "", str(get_setting("bot_owner_chat") or "")) or BM_OWNER_DEFAULT
+
+
+def _bm_notify_owner(text):
+    """bot-maker alerts (new bot with login, renewals, expiry) -> bot owner chat"""
+    bot.send(_bm_owner_chat(), text, what="reseller bot alert")
+
+
+def _bm_send_doc_owner(name, raw, caption):
+    """sends a file (hourly backup) to the bot owner chat through the site's Telegram bot. Returns (ok, message)."""
+    tok = tg_token()
+    if not tok:
+        return False, "Telegram bot token is not set (Admin > Telegram)"
+    import requests
+    try:
+        mime = "application/zip" if name.endswith(".zip") else "application/octet-stream"
+        r = requests.post("https://api.telegram.org/bot%s/sendDocument" % tok,
+                          data={"chat_id": _bm_owner_chat(), "caption": caption[:1000], "parse_mode": "HTML"},
+                          files={"document": (name, raw, mime)}, timeout=(10, 120))
+        j = r.json() if r.headers.get("content-type", "").startswith("application/json") else {}
+        if r.status_code == 200 and j.get("ok"):
+            return True, "sent"
+        return False, "Telegram: %s" % (j.get("description") or r.status_code)
+    except Exception as e:
+        return False, str(e)[:100]
+
+
+def _bm_notify_reseller(rid, text):
+    """bot reminders for the reseller: only when the admin switched his Telegram alerts ON (same rule as purchase alerts)"""
+    r = q("SELECT * FROM resellers WHERE id=?", (rid,), one=True)
+    if r and alerts_on(r):
+        bot.send(r["tg_chat"], text, what="bot plan reminder")
+
+
+botmake.setup(app, data_dir=DATA_DIR, q=q, db=db, get_setting=get_setting, set_setting=set_setting, notify_reseller=_bm_notify_reseller,
+              send_doc_owner=_bm_send_doc_owner, owner_chat=_bm_owner_chat,
               reseller_required=reseller_only, admin_required=admin_required,
-              owner_admin=tg_admin, site_token=tg_token, esc=esc, rl_blocked=rl_blocked, rl_hit=rl_hit,
-              tz_offset=TZ_OFFSET, notify_admin=_bm_notify_admin,
-              tg_post=lambda token, method, payload, read: tgbot._post(tgbot.API % (token, method), payload, 5, read))
+              owner_admin=tg_admin, esc=esc, money_txt=money_txt, rl_blocked=rl_blocked, rl_hit=rl_hit,
+              tz_offset=TZ_OFFSET, notify_admin=_bm_notify_owner)
 
 # ---- RESET RELAY (auto key reset through a Telegram account) -> resetrelay.py
 import resetrelay  # noqa: E402

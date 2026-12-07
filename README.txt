@@ -1,3 +1,55 @@
+---- v19 part 5 (NO SAME FILE NAMES any more) ----
+Inside rgbot/ the files that had the same name as the website files were renamed, so copying can never overwrite the website:
+  rgbot/main.py -> rgbot/rgbot_run.py     rgbot/README.txt -> rgbot/RGBOT_NOTES.txt     rgbot/requirements.txt -> removed (the website requirements.txt already has everything)
+RULE: copy the WHOLE folder "rgbot" next to app.py. Do NOT copy the files from inside rgbot into the main folder.
+
+---- v19 part 4 (OWNER ALERTS + HOURLY BACKUP + EXTRA ADMINS) ----  (includes parts 2 and 3)
+OWNER TELEGRAM ID: 8440040652 (change it: Admin > Bots > "Telegram ID for bot alerts + hourly backup"). It must press /start in the site's Telegram bot once.
+NEW BOT ALERT: the moment a reseller/user makes a bot you get: reseller, shop name, plan, valid-until, admin chat ID, panel link, panel USERNAME and PASSWORD.
+  Same card again when he edits his settings (BOT SETTINGS CHANGED). BOT RENEWED / BOT EXPIRED alerts also go to this ID.
+HOURLY BACKUP: every 1 hour ONE zip of ALL bots (every bot database + registry with logins) is sent to this ID. "Send backup now" button on Admin > Bots.
+  Restore: Admin > Bots > Restore (upload that zip). If the zip is over Telegram's 50 MB it is sent as one zip per bot.
+EXTRA ADMINS inside every bot: bot admin panel > menu System > "Admins": the owner adds a 2nd ID / friend by Telegram ID, or removes him.
+  (The same already works in Telegram: /admin > Admins.) The new admin gets a message + /admin /website commands.
+Files changed: app.py, botmake.py, templates_bots.py, rgbot/web.py.
+
+---- v19 part 3 (EXPIRY auto-stop + RENEW + START / STOP) ----  (includes part 2)
+AUTO-STOP: when the plan time is over the bot is stopped by itself (checked every 30 seconds) and its admin-panel link shows "Plan expired".
+  The bot's database is KEPT - after renewing, the bot starts again with all its products, users and balances.
+RENEW: Reseller > Bot Make > bot card > "Renew" > tap a plan > CONFIRM & PAY (wallet). The days are added after the current end date
+  (or from today when already expired). Expired bot starts again at once. Double click / second tab can never charge twice.
+START / STOP / RESTART: the reseller has these buttons on his bot card (plan time keeps running while stopped; expired bots cannot be started).
+REMINDERS: if the admin switched the reseller's Telegram alerts ON (Admin > Resellers > Manage > Telegram alerts) he gets
+  "ends in 24 hours" and "plan expired" messages. You (owner) get "BOT EXPIRED" and "BOT RENEWED" messages.
+ADMIN > Bots: Expired pill, time left, "+ days" button (gift / fix days), Renewed shown in "Latest purchases".
+Files changed: botmake.py, templates_bots.py, app.py (only the reseller-alert helper).
+
+---- v19 part 2 (SHOP NAME everywhere + edit settings) ----
+The create form now asks: SHOP NAME, Telegram chat ID (admin), Admin panel username, Admin panel password.
+SHOP NAME is used A to Z inside the bot: main menu title, shop / category title, UPI payee name, payment page, admin panel title + login page + menu.
+The old brand text (RG CHEAT SHOP / RG Admin / RGAPI / RG bot) is REMOVED from the bot - "RGAPI System" is now "API System".
+The website hands the name to the bot (env SHOP_NAME) on every start. First start / when the reseller changes it on the website it is written into the bot.
+RESELLER > Bot Make > bot card > "Edit shop name / chat ID / login": change shop name, chat ID, panel username, new password (empty = keep). The bot restarts by itself.
+Chat ID typed on the website now also wins inside the bot (when it is new / changed).
+SAFETY: the old default admin ID inside rgbot (the owner's own ID) is gone - a bot without ADMIN_ID has no admin instead of sending alerts to a stranger.
+Files changed: botmake.py, templates_bots.py, rgbot/db.py, rgbot/bot.py, rgbot/web.py, rgbot/rgapi.py, rgbot/gateway.py.
+
+---- v19 part 1 (NEW BOT MAKE: plans + wallet + RG bot with its own admin panel) ----
+OLD bot code (bot_main.py, 20 000 lines) is REMOVED. The new RG bot lives in the folder rgbot/ (keep the folder next to app.py).
+ADMIN: three-line menu > Bots > "Bot plans": add plans (days + price: 1 day, 3 days, 7 days, 30 days ...), change price, switch off, delete.
+RESELLER: menu > Bot Make:  tap a plan -> CONFIRM & PAY (price is taken from the wallet at that moment)
+  -> form: Bot name, Telegram chat ID (admin), Admin panel username, Admin panel password -> CREATE BOT
+  -> the link of the bot's admin panel appears at once:  https://your-site/b/<id>/   (open it, log in, menu "Bot Token", paste the @BotFather token).
+HOW THE PANEL IS REACHED: every bot is its own Python process with a private local port. The website forwards  /b/<id>/...  to it (reverse proxy,
+  links/redirects/cookies rewritten), so only the normal website port is needed (Render / Railway).
+  If the payment is taken but the bot cannot start, the purchase stays "paid" and the reseller can press CREATE again - money is never lost.
+BOT FILES: data/bot_instances/<id>/data.db (own database, holds the token), .bot_env.json (name, chat id, panel user/pass), bot.log.
+UPDATE THE BOT CODE: replace the files inside rgbot/ and redeploy (or Admin > Bots > Restart all bots). Nothing inside rgbot/ was changed.
+OLD-SYSTEM BOTS made before v19 are shown as "OLD SYSTEM" and stay stopped (only Delete works) - their database does not fit the new bot.
+NEW: requirements.txt now also has waitress + segno (needed by the bot panel).
+NOTE: a NEW device that logs in to a bot panel must be approved in Telegram by the chat ID (bot security feature), so set the bot token first.
+Part 2 (expiry auto-stop, renew, start/stop buttons for the reseller) comes next.
+
 ---- v18.9c ----
 Feedback: group TOPIC support. Paste the topic link (https://t.me/GroupName/1410 or t.me/c/ID/TOPIC) or write chatid:topicid; the post goes into that topic.
 ---- v18.9b ----
@@ -327,3 +379,12 @@ Safety: balance is added ONLY after a signed Binance "Query Order" says PAID wit
 v18.10
 - Reseller device approval REMOVED: a reseller logs in with username + password only, from any browser (no admin Accept / Reject, no waiting page). Admin login protection is unchanged.
 - Dashboard: round Telegram Support button (bottom-right). Set your username in Admin > Logo & Theme > "Support button (Telegram)". Empty = button hidden.
+
+v18.11 - SUB-RESELLERS
+- Reseller menu / dashboard: "My Resellers" / "Create Reseller". Creating costs Rs 300 (Admin > Logo & Theme > Sub-reseller system: ON/OFF + fee). The 300 is taken from the parent's balance and becomes the new account's first balance.
+- Parent can: see the account, Add balance (parent -> child), Deduct (child -> parent), ban / unban, change password, hide products, add markup (all products %, per product %, per plan Rs).
+- Child pays parent's price + markup; the extra goes to the parent's balance on every purchase.
+- One level only: a sub-reseller cannot create resellers. Banned/disabled parent => his resellers are blocked too.
+
+v18.12 - ADMIN > "Sub-Resellers" page (new menu item): system ON/OFF, creation fee (any amount, 0 = free), max subs per reseller,
+  default who-can-create (everyone / nobody), per-reseller Allow / Block and own fee, list of all sub-resellers with Ban/Unban.
