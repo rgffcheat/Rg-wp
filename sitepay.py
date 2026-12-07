@@ -1,0 +1,415 @@
+"""
+WEBSITE PAYMENT SYSTEM  (built in - same system as the RG bot: no gateway server, no API token, no webhook)
+
+Two accounts, ONE of them is ON at a time (Admin > Gateway):
+
+  PAYTM    Merchant ID (MID) + UPI ID + Shop name.   NO Merchant Key.
+           QR = a UPI link made locally from your UPI ID / shop name, the order id travels inside the link (tr=).
+           Payment is verified with Paytm's merchant status lookup (MID + order id) -> TXN_SUCCESS + exact amount.
+
+  FAMPAY   Gmail + 16-letter Gmail App Password + UPI ID + Shop name.
+           QR = UPI link from your FamPay UPI ID. The payment is detected from the "money received" e-mail in that
+           Gmail. Safety: only mails whose sender contains "fam" AND that passed DKIM count (fake mails are ignored),
+           debit mails are ignored, one mail can pay only ONE order. Each open order gets its own amount
+           (a few paise are added when two open orders would have the same amount).
+
+Settings (table `settings`, same as everything else on the site):
+  ps_active   '' | 'paytm' | 'fampay'
+  ps_pt_mid, ps_pt_upi, ps_pt_shop
+  ps_fp_gmail, ps_fp_pw, ps_fp_upi, ps_fp_shop
+  ps_minutes  how long a QR is valid (default 5)
+  ps_connected '1' after a successful "Save & Connect"
+
+The module does not import app.py (no circular import): app.py calls  sitepay.init(get_setting, q, brand_name)  once.
+"""
+import re, time, email, random, hashlib, json, imaplib, threading, sqlite3, requests
+from decimal import Decimal
+from datetime import datetime, timezone, timedelta
+from urllib.parse import quote
+from email.header import decode_header, make_header
+from email.utils import parsedate_to_datetime
+
+UPI_RE = re.compile(r"^[\w.\-]{2,}@[A-Za-z0-9]{2,}$")
+GMAIL_RE = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
+STATE = {"fp_err": "", "pt_err": "", "fp_last": 0.0}      # shown in Admin > Gateway
+
+_H = {"get": None, "q": None, "brand": None}
+
+
+def init(get_setting, q, brand_name=None):
+    _H["get"], _H["q"], _H["brand"] = get_setting, q, brand_name
+
+
+def _g(k):
+    return (str(_H["get"](k, "") or "")).strip()
+
+
+def _q(*a, **kw):
+    return _H["q"](*a, **kw)
+
+
+# ------------------------------------------------------------------ settings
+def active():
+    """'paytm' | 'fampay' | '' - the ON one, only if its details are complete"""
+    a = _g("ps_active")
+    if a == "paytm" and _g("ps_pt_mid") and UPI_RE.match(_g("ps_pt_upi")):
+        return "paytm"
+    if a == "fampay" and GMAIL_RE.match(_g("ps_fp_gmail")) and len(_pw()) == 16 and UPI_RE.match(_g("ps_fp_upi")):
+        return "fampay"
+    return ""
+
+
+def configured():
+    return bool(active())
+
+
+def _pw():
+    return re.sub(r"\s", "", _g("ps_fp_pw"))
+
+
+def minutes():
+    try:
+        m = int(float(_g("ps_minutes") or 5))
+    except ValueError:
+        m = 5
+    return min(max(m, 2), 30)
+
+
+def shop():
+    k = "ps_fp_shop" if active() == "fampay" else "ps_pt_shop"
+    b = ""
+    try:
+        b = _H["brand"]() if _H["brand"] else ""
+    except Exception:
+        b = ""
+    return _g(k) or b or "Store"
+
+
+def status_line():
+    a = active()
+    err = STATE["pt_err"] if a == "paytm" else (STATE["fp_err"] if a == "fampay" else "")
+    return a, err
+
+
+# ------------------------------------------------------------------ PAYTM (MID + UPI ID, no key)
+_pt_sem = threading.Semaphore(6)          # at most 6 Paytm calls at the same time
+_pt_gap = {}                              # order id -> last check time
+_tl = threading.local()
+
+
+def _http():
+    s = getattr(_tl, "s", None)
+    if s is None:
+        s = _tl.s = requests.Session()
+    return s
+
+
+def _pt_new_order_id():
+    return "PTM" + datetime.now(timezone.utc).strftime("%Y%m%d%H%M%S") + "".join(random.choice("0123456789") for _ in range(4))
+
+
+def _pt_status_raw(mid, order_id):
+    qs = json.dumps({"MID": mid, "ORDERID": order_id}, separators=(",", ":"))
+    with _pt_sem:
+        r = _http().get("https://securegw.paytm.in/merchant-status/getTxnStatus", params={"JsonData": qs},
+                        headers={"User-Agent": "Mozilla/5.0"}, timeout=10)
+    r.raise_for_status()
+    return r.json()
+
+
+def _pt_create(order_id, amount):
+    oid = _pt_new_order_id()
+    uri = (f"upi://pay?pa={quote(_g('ps_pt_upi'))}&pn={quote(shop())}&am={float(amount):.2f}&cu=INR"
+           f"&tr={oid}&tn={quote('Order ' + oid)}")
+    return oid, uri
+
+
+def _pt_check(t):
+    now = time.time()
+    oid = t["ref"]
+    if not oid:
+        return None
+    if now - _pt_gap.get(oid, 0) < 2:
+        return None
+    _pt_gap[oid] = now
+    if len(_pt_gap) > 3000:
+        _pt_gap.clear()
+    try:
+        b = _pt_status_raw(_g("ps_pt_mid"), oid)
+        STATE["pt_err"] = ""
+    except Exception as e:
+        STATE["pt_err"] = str(e)[:100]
+        return None
+    if str(b.get("STATUS", "")) != "TXN_SUCCESS":
+        return None
+    want = Decimal(str(t["pay_amount"] or t["amount"])).quantize(Decimal("0.01"))
+    try:
+        got = Decimal(str(b.get("TXNAMOUNT", "0"))).quantize(Decimal("0.01"))
+    except Exception:
+        return None
+    if got != want:                       # paid a different amount: never auto-complete
+        return None
+    utr = str(b.get("BANKTXNID") or b.get("TXNID") or "").strip()
+    return {"utr": utr or ("PT:" + oid), "amount": float(t["amount"])}
+
+
+# ------------------------------------------------------------------ FAMPAY (Gmail)
+_CREDIT = re.compile(r"(received|credited|paid you|sent you|payment from)", re.I)
+_DEBIT = re.compile(r"(debited|you paid|you sent|paid to|sent to)", re.I)
+_AMT = re.compile(r"(?:₹|Rs\.?|INR)\s*([\d,]+(?:\.\d{1,2})?)", re.I)
+_UTR = re.compile(r"\b(\d{12})\b")
+_scan_lock = threading.Lock()
+_alloc_lock = threading.Lock()
+_conn = {"m": None, "t": 0.0}
+_box = {"uidv": None, "last": 0, "items": []}      # parsed credit mails of the last day
+_fails = {"n": 0, "until": 0.0}
+_seen_ready = {"ok": False}
+
+
+def _seen_init():
+    if _seen_ready["ok"]:
+        return
+    _q("CREATE TABLE IF NOT EXISTS ps_seen(msgid TEXT PRIMARY KEY, order_id TEXT, ts REAL)", commit=True)
+    _seen_ready["ok"] = True
+
+
+def _mail_text(msg):
+    parts = []
+    for p in (msg.walk() if msg.is_multipart() else [msg]):
+        ct = p.get_content_type()
+        if ct not in ("text/plain", "text/html"):
+            continue
+        try:
+            s = p.get_payload(decode=True).decode(p.get_content_charset() or "utf-8", "ignore")
+        except Exception:
+            continue
+        parts.append(re.sub(r"<[^>]+>", " ", s) if ct == "text/html" else s)
+    return re.sub(r"\s+", " ", " ".join(parts))
+
+
+def _parse(raw):
+    """a 'money received' mail -> {key, paise, ts, utr}; anything else (debit, fake, other sender) -> None"""
+    msg = email.message_from_bytes(raw)
+    frm = str(make_header(decode_header(msg.get("From", "")))).lower()
+    subj = str(make_header(decode_header(msg.get("Subject", ""))))
+    if (_g("ps_fp_sender") or "fam").lower() not in frm:
+        return None
+    body = subj + " " + _mail_text(msg)
+    if not _CREDIT.search(body) or _DEBIT.search(subj):
+        return None
+    auth = " ".join(msg.get_all("Authentication-Results") or []).lower()
+    if "dkim=pass" not in auth:                       # fake / spoofed mail: never counts
+        return None
+    m = _AMT.search(body)                              # FIRST amount only (later ones can be balances)
+    if not m:
+        return None
+    try:
+        paise = int((Decimal(m.group(1).replace(",", "")) * 100).to_integral_value())
+        ts = parsedate_to_datetime(msg.get("Date"))
+        ts = (ts if ts.tzinfo else ts.replace(tzinfo=timezone.utc)).timestamp()
+    except Exception:
+        return None
+    mid = msg.get("Message-ID") or raw[:200].decode("latin1")
+    key = hashlib.sha1(mid.encode()).hexdigest()[:24]
+    ut = _UTR.search(body)
+    return {"key": key, "paise": paise, "ts": ts, "utr": ut.group(1) if ut else "MSG" + key[:12].upper()}
+
+
+def _imap():
+    m = _conn["m"]
+    if m and time.time() - _conn["t"] < 20:
+        return m
+    if m:
+        try:
+            m.noop()
+            _conn["t"] = time.time()
+            return m
+        except Exception:
+            _drop()
+    m = imaplib.IMAP4_SSL("imap.gmail.com", 993, timeout=20)
+    m.login(_g("ps_fp_gmail"), _pw())
+    _conn["m"], _conn["t"] = m, time.time()
+    return m
+
+
+def _drop():
+    m = _conn["m"]
+    _conn["m"] = None
+    if m:
+        try:
+            m.logout()
+        except Exception:
+            pass
+
+
+def _fetch_new(m):
+    m.select("INBOX", readonly=True)
+    try:
+        uidv = (m.response("UIDVALIDITY")[1] or [None])[0]
+    except Exception:
+        uidv = None
+    if _box["uidv"] != uidv:
+        _box.update(uidv=uidv, last=0, items=[])
+    if _box["last"]:
+        typ, data = m.uid("SEARCH", None, "UID", f"{_box['last'] + 1}:*")
+    else:
+        since = (datetime.now(timezone.utc) - timedelta(days=1)).strftime("%d-%b-%Y")
+        typ, data = m.uid("SEARCH", None, "SINCE", since)
+    uids = sorted(int(x) for x in (data[0].split() if typ == "OK" and data and data[0] else []))
+    uids = [u for u in uids if u > _box["last"]][-80:]
+    if uids:
+        t, d = m.uid("FETCH", ",".join(map(str, uids)), "(BODY.PEEK[])")     # all new mails in ONE request
+        for part in (d if t == "OK" and d else []):
+            if isinstance(part, tuple) and part[1]:
+                r = _parse(part[1])
+                if r and all(x["key"] != r["key"] for x in _box["items"]):
+                    _box["items"].append(r)
+        _box["last"] = max(uids)
+    cut = time.time() - 86400
+    _box["items"] = [x for x in _box["items"] if x["ts"] >= cut]
+
+
+def _scan(force=False):
+    """read the Gmail ONCE for every open order. Never raises."""
+    now = time.time()
+    if not force and (now - STATE["fp_last"] < 0.8 or now < _fails["until"]):
+        return
+    if not _scan_lock.acquire(blocking=False):           # someone is already reading: use their result
+        return
+    try:
+        STATE["fp_last"] = time.time()
+        _seen_init()
+        try:
+            _fetch_new(_imap())
+        except (imaplib.IMAP4.abort, OSError):           # connection dropped: reconnect once
+            _drop()
+            _fetch_new(_imap())
+        _fails.update(n=0, until=0.0)
+        STATE["fp_err"] = ""
+    except imaplib.IMAP4.error:
+        _drop()
+        _fails["n"] += 1
+        _fails["until"] = time.time() + min(60, _fails["n"] * 5)
+        STATE["fp_err"] = "Gmail login failed - check Gmail / 16-letter app password / IMAP enabled."
+    except Exception as e:
+        _drop()
+        _fails["n"] += 1
+        _fails["until"] = time.time() + min(60, _fails["n"] * 5)
+        STATE["fp_err"] = "Gmail check error: " + str(e)[:100]
+    finally:
+        _scan_lock.release()
+
+
+def _fp_check(t):
+    _scan()
+    _seen_init()
+    want = int((Decimal(str(t["pay_amount"] or t["amount"])) * 100).to_integral_value())
+    lo = (t["created"] or 0) - 30
+    for x in sorted(list(_box["items"]), key=lambda r: r["ts"]):
+        if x["paise"] == want and x["ts"] >= lo:
+            try:
+                row = _q("SELECT order_id FROM ps_seen WHERE msgid=?", (x["key"],), one=True)
+                if row:
+                    if row["order_id"] != t["order_id"]:       # this mail already paid ANOTHER order
+                        continue
+                else:
+                    _q("INSERT INTO ps_seen(msgid,order_id,ts) VALUES(?,?,?)", (x["key"], t["order_id"], time.time()), commit=True)
+            except sqlite3.IntegrityError:
+                continue                                         # somebody else took it a moment ago
+            except Exception:
+                return None
+            return {"utr": x["utr"], "amount": float(t["amount"])}
+    return None
+
+
+def _fp_alloc(base_paise, order_id):
+    """first free amount: exact, then +1 paise, +2 ... so two open orders never share one amount. Call under _alloc_lock."""
+    rows = _q("SELECT amount, pay_amount FROM topups WHERE provider='fampay' AND status='pending' AND deadline>? AND order_id<>?",
+              (int(time.time()), order_id))
+    used = {int((Decimal(str(r["pay_amount"] or r["amount"])) * 100).to_integral_value()) for r in rows}
+    for i in range(0, 80):
+        if base_paise + i not in used:
+            return base_paise + i
+    return None
+
+
+# ------------------------------------------------------------------ public API
+def provider():
+    """value stored in topups.provider for new payments"""
+    return active()
+
+
+def create(order_id, amount):
+    """Returns dict(ref, pay_uri, qr_url, app_pay, checkout, exp, pay_amount). Raises ValueError with a readable message."""
+    a = active()
+    if not a:
+        raise ValueError("Payment System is not set up (Admin > Gateway).")
+    now = int(time.time())
+    exp = now + minutes() * 60
+    if a == "paytm":
+        oid, uri = _pt_create(order_id, amount)
+        return dict(ref=oid, pay_uri=uri, qr_url="", app_pay=1, checkout="", exp=exp, pay_amount=round(float(amount), 2))
+    with _alloc_lock:
+        base = int((Decimal(str(amount)) * 100).to_integral_value())
+        paise = _fp_alloc(base, order_id)
+        if paise is None:
+            raise ValueError("Too many open payments for this amount, try again in a minute.")
+        pay_amt = paise / 100
+        _q("UPDATE topups SET pay_amount=? WHERE order_id=?", (pay_amt, order_id), commit=True)      # reserve it before the lock opens
+    uri = f"upi://pay?pa={quote(_g('ps_fp_upi'))}&pn={quote(shop())}&am={pay_amt:.2f}&cu=INR&tn={quote(order_id)}"
+    return dict(ref=order_id, pay_uri=uri, qr_url="", app_pay=1, checkout="", exp=exp, pay_amount=pay_amt)
+
+
+def check(t):
+    """t = topups row. Returns {'utr','amount'} ONLY when the money really arrived (exact amount), else None. Never raises."""
+    try:
+        a = active()
+        if a == "paytm" and t["provider"] == "paytm":
+            return _pt_check(t)
+        if a == "fampay" and t["provider"] == "fampay":
+            return _fp_check(t)
+        if t["provider"] == "paytm" and _g("ps_pt_mid"):          # QR made earlier, account switched meanwhile: still check it
+            return _pt_check(t)
+        if t["provider"] == "fampay" and GMAIL_RE.match(_g("ps_fp_gmail")) and len(_pw()) == 16:
+            return _fp_check(t)
+    except Exception:
+        pass
+    return None
+
+
+def connect_test():
+    """'Save & Connect' button. Returns (ok, message, uri_for_test_qr)."""
+    a = _g("ps_active")
+    if a == "paytm":
+        if not _g("ps_pt_mid"):
+            return False, "Paytm: enter the Merchant ID (MID).", ""
+        if not UPI_RE.match(_g("ps_pt_upi")):
+            return False, "Paytm: enter a valid UPI ID (name@paytm).", ""
+        try:
+            b = _pt_status_raw(_g("ps_pt_mid"), "TESTCONN0001")
+        except Exception as e:
+            return False, "Cannot reach Paytm: " + str(e)[:120], ""
+        _, uri = _pt_create("TEST", 1)
+        return True, (f"Paytm reached (reply: {b.get('RESPCODE', '')} {str(b.get('RESPMSG', ''))[:60]}). "
+                      f"UPI {_g('ps_pt_upi')}. Now make a Rs 1 test payment to confirm."), uri
+    if a == "fampay":
+        if not GMAIL_RE.match(_g("ps_fp_gmail")):
+            return False, "FamPay: enter your Gmail.", ""
+        if len(_pw()) != 16:
+            return False, "FamPay: the Gmail app password must be 16 letters/digits.", ""
+        if not UPI_RE.match(_g("ps_fp_upi")):
+            return False, "FamPay: enter a valid UPI ID (name@bank).", ""
+        try:
+            m = imaplib.IMAP4_SSL("imap.gmail.com", 993, timeout=15)
+            m.login(_g("ps_fp_gmail"), _pw())
+            m.logout()
+        except imaplib.IMAP4.error:
+            return False, "Gmail login failed. Check the Gmail, the 16-letter app password and that IMAP is enabled.", ""
+        except Exception as e:
+            return False, "Could not reach Gmail: " + str(e)[:100], ""
+        _drop()
+        _box.update(uidv=None, last=0, items=[])
+        _fails.update(n=0, until=0.0)
+        uri = f"upi://pay?pa={quote(_g('ps_fp_upi'))}&pn={quote(shop())}&am=1.00&cu=INR&tn=TEST"
+        return True, f"FamPay connected · Gmail OK · UPI {_g('ps_fp_upi')}", uri
+    return False, "Choose Paytm or FamPay as ON first.", ""
