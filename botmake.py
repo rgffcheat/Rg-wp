@@ -496,6 +496,22 @@ def _tell_reseller(r, text):
         pass
 
 
+def remind_lead(plan_days):
+    """how long BEFORE the end the 'plan ends soon' message is sent, by the length of the plan:
+    1 day plan -> 2 hours before | 2-3 days -> 12 hours | 4-7 days -> 1 day | longer (e.g. 30 days) -> 2 days"""
+    try:
+        d = int(plan_days or 0)
+    except (TypeError, ValueError):
+        d = 0
+    if d <= 1:
+        return 2 * 3600
+    if d <= 3:
+        return 12 * 3600
+    if d <= 7:
+        return 86400
+    return 2 * 86400
+
+
 def _expiry_check(r):
     iid = r["instance_id"]
     ea = int(r["expires_at"] or 0)
@@ -517,10 +533,11 @@ def _expiry_check(r):
                                   % (H["esc"](r["reseller_name"] or "-"), H["esc"](r["bot_name"])))
             except Exception:
                 pass
-    elif ea - now <= REMIND_BEFORE and warned < 1:
+    elif ea - now <= remind_lead(r["plan_days"]) and warned < 1:
         H["q"]("UPDATE reseller_bots SET warned=1 WHERE instance_id=?", (iid,), commit=True)
         _tell_reseller(r, "<blockquote>\u23F3 <b>BOT ENDS SOON</b></blockquote>\n\U0001F4DB Shop: <b>%s</b>\n"
-                          "Your bot plan ends in less than 24 hours (%s). Renew it in <b>Bot Make</b> so it does not stop."
+                          "Your bot plan ends soon (%s). Renew it in <b>Bot Make</b> so it does not stop - the days are added to the end date, "
+                          "and if it already stopped it starts again at once with all your data."
                           % (H["esc"](r["bot_name"]), left_text(ea)))
 
 
@@ -1109,6 +1126,89 @@ def restore_all_zip(upload):
                     int(b.get("expires_at") or 0), int(b.get("order_id") or 0)), commit=True)
             done += 1
     return done, skipped          # the watchdog starts the restored bots within ~30 seconds
+
+
+# ------------------------------------------------------------------ bots INSIDE the site's own backup (Admin > Backup)
+def export_for_backup():
+    """Everything needed to bring every reseller bot back from the site's ONE backup file:
+    the bot rows, each bot's login settings (.bot_env.json) and each bot's own database (data.db, compressed),
+    the bot plans / orders, and the bot code if it was uploaded in the panel. Never raises."""
+    import base64, zlib
+    out = dict(version=1, bots=[], plans=[], orders=[], code="")
+    try:
+        for r in rows():
+            if int(r["ver"] or 1) < 2:
+                continue
+            iid = r["instance_id"]
+            item = dict(row={k: r[k] for k in r.keys() if k != "id"}, env=_read_env(iid), db="")
+            try:
+                item["db"] = base64.b64encode(zlib.compress(snapshot_db(iid), 6)).decode("ascii")
+            except Exception:
+                pass
+            out["bots"].append(item)
+        out["plans"] = [dict(x) for x in H["q"]("SELECT * FROM bot_plans")]
+        out["orders"] = [dict(x) for x in H["q"]("SELECT * FROM bot_orders")]
+        if code_source() == "uploaded":
+            out["code"] = base64.b64encode(code_zip_bytes()).decode("ascii")
+    except Exception as e:
+        print("[botmake] backup export error: %s" % e, flush=True)
+    return out
+
+
+def import_from_backup(p):
+    """Restore the bots that are inside a site backup. A bot that already exists on this server is NOT touched
+    (its live data is never overwritten). Returns (restored, skipped). The watchdog starts them within ~30 seconds."""
+    import base64, zlib
+    if not isinstance(p, dict):
+        return 0, 0
+    q = H["q"]
+    try:
+        if p.get("code") and code_source() == "missing":
+            install_code_zip(io.BytesIO(base64.b64decode(p["code"])))
+    except Exception as e:
+        print("[botmake] backup code restore: %s" % e, flush=True)
+    for table, key in (("bot_plans", "plans"), ("bot_orders", "orders")):
+        try:
+            cols = {r["name"] for r in q("PRAGMA table_info(%s)" % table)}
+            for row in p.get(key) or []:
+                ks = [k for k in row if k in cols]
+                if ks:
+                    q("INSERT OR IGNORE INTO %s(%s) VALUES(%s)" % (table, ",".join(ks), ",".join("?" * len(ks))),
+                      [row[k] for k in ks], commit=True)
+        except Exception as e:
+            print("[botmake] backup %s restore: %s" % (table, e), flush=True)
+    cols = {r["name"] for r in q("PRAGMA table_info(reseller_bots)")}
+    done = skipped = 0
+    for item in p.get("bots") or []:
+        try:
+            row, env = dict(item.get("row") or {}), dict(item.get("env") or {})
+            iid = str(row.get("instance_id") or "")
+            if not re.fullmatch(r"[0-9a-f]{16}", iid) or not env.get("panel_user") or int(row.get("ver") or 2) < 2:
+                skipped += 1
+                continue
+            if row_by_iid(iid):
+                skipped += 1
+                continue
+            res = None
+            if row.get("reseller_id"):
+                res = q("SELECT id FROM resellers WHERE id=?", (row["reseller_id"],), one=True)
+            if not res and row.get("reseller_name"):
+                res = q("SELECT id FROM resellers WHERE username=?", (row["reseller_name"],), one=True)
+            d = inst_dir(iid)
+            d.mkdir(parents=True, exist_ok=True)
+            if item.get("db") and not (d / "data.db").exists():
+                (d / "data.db").write_bytes(zlib.decompress(base64.b64decode(item["db"])))
+            env["port"] = _free_port()
+            _write_env(iid, env)
+            row["reseller_id"] = res["id"] if res else None
+            row["updated"] = int(time.time())
+            ks = [k for k in row if k in cols and k != "id"]
+            q("INSERT INTO reseller_bots(%s) VALUES(%s)" % (",".join(ks), ",".join("?" * len(ks))), [row[k] for k in ks], commit=True)
+            done += 1
+        except Exception as e:
+            skipped += 1
+            print("[botmake] backup bot restore: %s" % e, flush=True)
+    return done, skipped
 
 
 # ------------------------------------------------------------------ reverse proxy: /b/<id>/...  ->  127.0.0.1:<bot port>

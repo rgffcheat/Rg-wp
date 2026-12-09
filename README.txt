@@ -1,3 +1,23 @@
+---- v19 part 15: UNLIMITED PASS (one product, price + days) ----
+Admin > Unlimited: choose a product, set the price and the days, press Create. A reseller/user opens "Unlimited" in the menu and pays by WALLET or by QR (same QR system as Add Balance).
+While the pass runs: that ONE product costs 0 (any quantity, panel + API + reseller bots), every other product is charged as normal. When the days end the normal price is charged again by itself.
+Buying again while it runs ADDS the days after the current end. A QR payment for a pass does not go to the wallet, it only starts the pass.
+SHOW / HIDE: each offer has ON/OFF, and "Show to": Everybody / Only the listed usernames / Everybody EXCEPT the listed usernames. Hiding an offer never removes a pass that was already bought. Admin can also Remove a running pass.
+/api/v1/products now also returns "unlimited" (true/false) and "your_price" per plan; "price" stays the normal price so reseller bots keep working.
+Files changed: app.py only (new tables are created automatically).
+
+---- v19 part 14: bot plan reminder by plan length ----
+"BOT ENDS SOON" message to the reseller: 1-day plan -> 2 hours before the end | 2-3 days -> 12 hours | 4-7 days -> 1 day | longer (30 days) -> 2 days.
+Renew (Bot Make > Renew) while running: the days are ADDED to the end date and the reminder timer starts again.
+Renew after it already expired: the bot starts again at once, with all its data (nothing is deleted when a plan ends, the bot is only stopped).
+
+---- v19 part 13: ONE backup file = site + ALL reseller bots ----
+Admin > Backup > Download (and the automatic 12-hour backup sent to your Telegram) now also contains every reseller bot:
+its own database (token, products, users, keys ...), its login settings and the bot plans/orders.
+After a new deploy: Admin > Backup > Upload Backup (Restore) with that ONE file -> resellers, products, settings AND all bots come back,
+each bot starts by itself within ~30 seconds. Nothing to do per bot. A bot that already exists on the server is never overwritten.
+The file now contains bot panel passwords - keep it private. (Admin > Bots > Backup all bots / Restore still works too.)
+
 ---- v19 part 12: BUILT-IN PAYMENT SYSTEM (same as the RG bot - no gateway / API / token / webhook) ----
 Admin > Gateway > "Payment System":
   ON account: OFF / Paytm / FamPay  (only the ON one makes QR codes; the other is switched OFF automatically)

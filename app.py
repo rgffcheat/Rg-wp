@@ -317,6 +317,13 @@ def init_db():
     CREATE TABLE IF NOT EXISTS sub_hidden(child_id INTEGER NOT NULL, product_id INTEGER NOT NULL, PRIMARY KEY(child_id, product_id));
     CREATE TABLE IF NOT EXISTS sub_log(id INTEGER PRIMARY KEY, parent_id INTEGER NOT NULL, child_id INTEGER NOT NULL,
       kind TEXT NOT NULL, amount REAL NOT NULL, note TEXT DEFAULT '', ts INTEGER NOT NULL);
+    CREATE TABLE IF NOT EXISTS unl_offers(id INTEGER PRIMARY KEY, product_id INTEGER NOT NULL, price REAL NOT NULL, days INTEGER NOT NULL,
+      enabled INTEGER NOT NULL DEFAULT 1, scope TEXT NOT NULL DEFAULT 'all', created INTEGER NOT NULL DEFAULT 0);
+    CREATE TABLE IF NOT EXISTS unl_scope(offer_id INTEGER NOT NULL, reseller_id INTEGER NOT NULL, PRIMARY KEY(offer_id, reseller_id));
+    CREATE TABLE IF NOT EXISTS unl_access(reseller_id INTEGER NOT NULL, product_id INTEGER NOT NULL, offer_id INTEGER NOT NULL DEFAULT 0,
+      started INTEGER NOT NULL, expires INTEGER NOT NULL, paid_total REAL NOT NULL DEFAULT 0, PRIMARY KEY(reseller_id, product_id));
+    CREATE TABLE IF NOT EXISTS unl_sales(id INTEGER PRIMARY KEY, reseller_id INTEGER NOT NULL, product_id INTEGER NOT NULL,
+      amount REAL NOT NULL, days INTEGER NOT NULL, via TEXT NOT NULL DEFAULT 'wallet', ts INTEGER NOT NULL);
     """)
     cols = [r[1] for r in c.execute("PRAGMA table_info(plans)")]
     for col, ddl in (("mode", "TEXT DEFAULT 'random'"), ("ext_url", "TEXT DEFAULT ''"),
@@ -1055,7 +1062,7 @@ def renumber_products(ids):
         c.close()
 
 
-def catalog(rid):
+def catalog(rid, with_unl=False):
     """v18: built with 4 queries in total (was 2-3 queries PER PLAN -> very slow with 100 products)."""
     out = []
     user = role_of(rid) == "user"
@@ -1066,6 +1073,7 @@ def catalog(rid):
     custom = {} if user else {r[0]: r[1] for r in q("SELECT plan_id, price FROM custom_prices WHERE reseller_id=?", (par or rid,))}
     rules = sub_rules(rid) if par else {}
     sub_hid = {r[0] for r in q("SELECT product_id FROM sub_hidden WHERE child_id=?", (rid,))} if par else set()
+    unl_set = set(unl_map(rid)) if with_unl else set()          # products this account has UNLIMITED access to right now
     by_prod = {}
     for pl in q("SELECT * FROM plans ORDER BY (CASE WHEN hours>0 THEN hours*3600 ELSE days*86400 END), id"):
         by_prod.setdefault(pl["product_id"], []).append(pl)
@@ -1085,7 +1093,11 @@ def catalog(rid):
                 price, cst = custom[pl["id"]], True
             else:
                 price, cst = pl["price"], False
+            list_price = price
+            if p["id"] in unl_set:
+                price = 0.0
             plans.append(dict(id=pl["id"], name=pl["name"], days=pl["days"], hours=pl["hours"] or 0, price=price, custom=cst,
+                              list_price=list_price, unl=(p["id"] in unl_set),
                               mode=pl["mode"] or "random", stock=stock.get(pl["id"], 0),
                               provider=""))  # provider name is hidden from customers
         icon = ("/picon/%d?v=%d" % (p["id"], p["icon_ver"] or 0)) if p["icon"] else ("/emoji/" + p["emoji_id"] if p["emoji_id"] else "")
@@ -1181,7 +1193,10 @@ def buy(rid, plan_id, via="panel"):
         else:
             cp = c.execute("SELECT price FROM custom_prices WHERE reseller_id=? AND plan_id=?", (rid, plan_id)).fetchone()
             price = cp["price"] if cp else pl["price"]
-        if r["balance"] < price:
+        unlimited = bool(unl_active(rid, pl["product_id"], c))
+        if unlimited:                                         # UNLIMITED PASS: this product costs nothing while the pass is running
+            price, margin = 0.0, 0.0
+        if price > 0 and r["balance"] < price:
             raise ValueError("Insufficient balance")
         now = int(time.time())
         mode, key = (pl["mode"] or "random"), None
@@ -1252,7 +1267,7 @@ def buy(rid, plan_id, via="panel"):
     except Exception:
         pass
     fb_post_async(r, pl, key)           # v18.9: masked post to the customer feedback channel
-    return dict(key=key, price=price, expires=exp, balance=bal, product=pl["pname"], plan=pl["name"])
+    return dict(key=key, price=price, expires=exp, balance=bal, product=pl["pname"], plan=pl["name"], unlimited=unlimited)
 
 
 # ---- payment gateway (FamPay style: /api/create_order.php + /api/verify.php)
@@ -1362,7 +1377,12 @@ def credit_topup(tid, d):
             return False
         c.execute("UPDATE topups SET status='paid', utr=?, paid_at=? WHERE id=?", (utr, int(time.time()), tid))
         upgrade = t["purpose"] == "upgrade"
-        if upgrade:                                         # paid "Full Reseller Upgrade": the account becomes a reseller, no balance is added
+        unl_info = None
+        if (t["purpose"] or "").startswith("unl:"):          # paid UNLIMITED PASS: the money does NOT go to the wallet, the pass starts
+            unl_info = unl_grant_paid(c, t)
+        if unl_info:
+            pass
+        elif upgrade:                                         # paid "Full Reseller Upgrade": the account becomes a reseller, no balance is added
             c.execute("UPDATE resellers SET role='reseller', otp_on=1 WHERE id=? AND role='user'", (t["reseller_id"],))
             c.execute("INSERT OR REPLACE INTO settings(k,v) VALUES(?,?)", ("upg_%d" % t["reseller_id"], "1"))
             _SET_CACHE.clear()
@@ -1371,7 +1391,9 @@ def credit_topup(tid, d):
         c.execute("COMMIT")
         try:
             rr = c.execute("SELECT * FROM resellers WHERE id=?", (t["reseller_id"],)).fetchone()
-            if upgrade:
+            if unl_info:
+                notify_unl(rr, unl_info, t["amount"], "UPI (auto)")
+            elif upgrade:
                 notify_upgrade(rr, t["amount"])
             else:
                 notify_topup(rr, t["amount"])
@@ -2538,7 +2560,7 @@ def dashboard():
 @app.route("/generate")
 @reseller_required
 def generate():
-    cat = [p for p in catalog(request.r["id"]) if p["plans"]]
+    cat = [p for p in catalog(request.r["id"], with_unl=True) if p["plans"]]
     return render_template("generate.html", r=request.r, cat=cat, page="generate")
 
 
@@ -3213,7 +3235,7 @@ def api_products():
     if raw is None and isinstance(body, dict):
         raw = body.get("product_ids") or body.get("ids")
     want = _id_list(raw)
-    cat = catalog(request.r["id"])
+    cat = catalog(request.r["id"], with_unl=True)
     missing = []
     if want and not str(request.args.get("all", "")).lower() in ("1", "true", "yes"):
         have = {p["id"] for p in cat}
@@ -3221,8 +3243,8 @@ def api_products():
         cat = [p for p in cat if p["id"] in want]
     return jsonify(success=True, currency="INR", count=len(cat), missing_ids=missing, products=[
         dict(product_id=p["id"], name=p["name"], position=n,
-             plans=[dict(plan_id=x["id"], name=x["name"], days=x["days"], hours=x["hours"], price=x["price"],
-                         currency="INR", available=(x["stock"] > 0 if x["mode"] == "stock" else True))
+             plans=[dict(plan_id=x["id"], name=x["name"], days=x["days"], hours=x["hours"], price=x.get("list_price", x["price"]),
+                         your_price=x["price"], unlimited=bool(x.get("unl")), currency="INR", available=(x["stock"] > 0 if x["mode"] == "stock" else True))
                     for x in p["plans"]])
         for n, p in enumerate(cat, 1)])
 
@@ -4675,6 +4697,10 @@ def build_backup():
     out = dict(app="reseller-panel", version=1, created=int(time.time()), tables={})
     for t in BACKUP_TABLES:
         out["tables"][t] = [dict(r) for r in q("SELECT * FROM %s" % t)]
+    try:                                                    # every reseller bot (with its own database) travels inside this ONE file
+        out["bots"] = botmake.export_for_backup()
+    except Exception:
+        pass
     name = "backup_%s.json" % time.strftime("%Y%m%d_%H%M", time.gmtime(time.time() + TZ_OFFSET))
     return name, json.dumps(out, ensure_ascii=False).encode("utf-8")
 
@@ -4832,7 +4858,14 @@ def admin_backup_restore():
             bot.refresh_map()                                   # premium emoji choices come back to life at once
         except Exception:
             pass
-        flash("Backup restored (%d records). Music is not part of this backup - restore it from the Music backup below." % total, "ok")
+        bots_msg = ""
+        try:                                                # bring back the reseller bots (their own data, token, users ...) - they start by themselves
+            n_b, n_s = botmake.import_from_backup(data.get("bots"))
+            if n_b or n_s:
+                bots_msg = " Bots: %d restored%s%s." % (n_b, " and starting now" if n_b else "", (", %d already existed (untouched)" % n_s) if n_s else "")
+        except Exception as e_:
+            bots_msg = " Bots could not be restored (%s) - use Admin > Bots > Restore." % str(e_)[:60]
+        flash("Backup restored (%d records).%s Music is not part of this backup - restore it from the Music backup below." % (total, bots_msg), "ok")
     except Exception as e:
         try:
             c.execute("ROLLBACK")
@@ -5555,6 +5588,297 @@ _wp = TEMPLATES["wallet_pay.html"]
 _wp = _wp.replace("Verification runs automatically for 5 minutes, even after you leave this page.{% endif %}",
                   "Verification runs automatically for {{mins}} minutes, even after you leave this page.{% endif %}")
 TEMPLATES["wallet_pay.html"] = _wp
+
+
+# ================================================================ v19 part 15: UNLIMITED PASS (per product)
+# Admin sets: product + price + days. A reseller/user pays (wallet or QR) and then gets that ONE product for FREE
+# (price 0, any quantity) until the days end. After that the normal price is charged again. Other products are always charged.
+# Admin can switch an offer ON/OFF and show it to everybody / only chosen accounts / everybody except chosen accounts.
+def unl_active(rid, product_id, c=None):
+    """Expiry (unix time) of a running pass of this account for this product, else 0."""
+    sql = "SELECT expires FROM unl_access WHERE reseller_id=? AND product_id=? AND expires>?"
+    a = (rid, product_id, int(time.time()))
+    row = c.execute(sql, a).fetchone() if c is not None else q(sql, a, one=True)
+    return int(row[0]) if row else 0
+
+
+def unl_map(rid):
+    """{product_id: expires} of every running pass of this account."""
+    return {r[0]: r[1] for r in q("SELECT product_id, expires FROM unl_access WHERE reseller_id=? AND expires>?", (rid, int(time.time())))}
+
+
+def unl_offer_visible(o, rid, ids):
+    if not int(o["enabled"] or 0):
+        return False
+    if o["scope"] == "only":
+        return rid in ids
+    if o["scope"] == "except":
+        return rid not in ids
+    return True
+
+
+def unl_offers_for(rid):
+    """Offers this account may see (ON + inside the show/hide rule)."""
+    out = []
+    sc = {}
+    for r in q("SELECT offer_id, reseller_id FROM unl_scope"):
+        sc.setdefault(r[0], set()).add(r[1])
+    for o in q("SELECT o.*, p.name pname FROM unl_offers o JOIN products p ON p.id=o.product_id "
+               "WHERE COALESCE(p.hidden,0)=0 ORDER BY o.id"):
+        if unl_offer_visible(o, rid, sc.get(o["id"], set())):
+            out.append(o)
+    return out
+
+
+def unl_menu(r):
+    """True when the 'Unlimited' menu link should be shown for this account."""
+    try:
+        rid = int(r["id"])
+        return bool(unl_map(rid)) or bool(unl_offers_for(rid))
+    except Exception:
+        return False
+
+
+app.jinja_env.globals["unl_menu"] = unl_menu
+
+
+def unl_grant(c, rid, offer_id, product_id, days, paid, via):
+    """Start or extend a pass (inside the caller's transaction). Returns the new end time."""
+    now = int(time.time())
+    row = c.execute("SELECT expires FROM unl_access WHERE reseller_id=? AND product_id=?", (rid, product_id)).fetchone()
+    base = row[0] if (row and row[0] > now) else now            # buying again while it runs = the days are ADDED
+    exp = base + int(days) * 86400
+    if row:
+        c.execute("UPDATE unl_access SET expires=?, offer_id=?, paid_total=paid_total+?, started=CASE WHEN expires>? THEN started ELSE ? END "
+                  "WHERE reseller_id=? AND product_id=?", (exp, offer_id, paid, now, now, rid, product_id))
+    else:
+        c.execute("INSERT INTO unl_access(reseller_id,product_id,offer_id,started,expires,paid_total) VALUES(?,?,?,?,?,?)",
+                  (rid, product_id, offer_id, now, exp, paid))
+    c.execute("INSERT INTO unl_sales(reseller_id,product_id,amount,days,via,ts) VALUES(?,?,?,?,?,?)", (rid, product_id, paid, int(days), via, now))
+    return exp
+
+
+def unl_grant_paid(c, t):
+    """QR payment verified (called inside credit_topup's transaction). purpose = 'unl:<offer_id>:<days>'."""
+    try:
+        _, oid, days = (t["purpose"] or "").split(":")
+        oid, days = int(oid), int(days)
+    except Exception:
+        return None
+    o = c.execute("SELECT o.*, p.name pname FROM unl_offers o JOIN products p ON p.id=o.product_id WHERE o.id=?", (oid,)).fetchone()
+    if not o:
+        return None                       # offer was deleted meanwhile: credit_topup puts the money in the wallet instead
+    exp = unl_grant(c, t["reseller_id"], oid, o["product_id"], days, t["amount"], "qr")
+    return dict(product=o["pname"], days=days, expires=exp)
+
+
+def notify_unl(r, info, amount, how):
+    if not r:
+        return
+    try:
+        if tg_admin():
+            bot.send(tg_admin(), "<blockquote>\U0001F48E <b>UNLIMITED PASS BOUGHT</b></blockquote>\n\U0001F464 <b>%s</b>\n\U0001F4E6 %s &middot; %s days\n"
+                                 "\U0001F4B8 Paid: <b>%s</b> (%s)\n\u23F3 Until: %s" % (esc(r["username"]), esc(info["product"]), info["days"], inr(amount), how, fmt(info["expires"])),
+                     what="unlimited pass (%s)" % r["username"])
+    except Exception:
+        pass
+
+
+def _unl_scope_ids(oid):
+    return {r[0] for r in q("SELECT reseller_id FROM unl_scope WHERE offer_id=?", (oid,))}
+
+
+@app.route("/unlimited")
+@reseller_required
+def unlimited_page():
+    r = request.r
+    mine = unl_map(r["id"])
+    names = {p["id"]: p["name"] for p in q("SELECT id, name FROM products")}
+    offers = unl_offers_for(r["id"])
+    rows = [dict(id=o["id"], product=o["pname"], price=o["price"], days=o["days"], active=bool(mine.get(o["product_id"])),
+                 until=fmt(mine[o["product_id"]]) if mine.get(o["product_id"]) else "") for o in offers]
+    shown = {o["product_id"] for o in offers}
+    extra = [dict(product=names.get(pid, "?"), until=fmt(exp)) for pid, exp in mine.items() if pid not in shown]   # pass still running, offer hidden/removed
+    return render_template("unlimited.html", r=r, rows=rows, extra=extra, ready=gw_is_ready(), page="unlimited")
+
+
+@app.route("/unlimited/buy", methods=["POST"])
+@reseller_required
+def unlimited_buy():
+    r = request.r
+    oid = int(num(request.form.get("offer_id")))
+    o = q("SELECT o.*, p.name pname FROM unl_offers o JOIN products p ON p.id=o.product_id WHERE o.id=? AND COALESCE(p.hidden,0)=0", (oid,), one=True)
+    if not o or not unl_offer_visible(o, r["id"], _unl_scope_ids(oid)):
+        flash("This offer is not available.", "err")
+        return redirect("/unlimited")
+    price, days = int(round(o["price"])), int(o["days"])
+    if request.form.get("method") == "wallet":
+        c = sqlite3.connect(DB, timeout=20, isolation_level=None)
+        c.row_factory = sqlite3.Row
+        try:
+            c.execute("BEGIN IMMEDIATE")
+            cur = c.execute("UPDATE resellers SET balance=balance-? WHERE id=? AND active=1 AND balance>=?", (price, r["id"], price))
+            if cur.rowcount != 1:
+                c.execute("ROLLBACK")
+                flash("Not enough wallet balance. Add balance or pay by QR.", "err")
+                return redirect("/unlimited")
+            exp = unl_grant(c, r["id"], oid, o["product_id"], days, price, "wallet")
+            c.execute("COMMIT")
+        except Exception as e:
+            try:
+                c.execute("ROLLBACK")
+            except Exception:
+                pass
+            flash("Could not activate: %s" % e, "err")
+            return redirect("/unlimited")
+        finally:
+            c.close()
+        notify_unl(r, dict(product=o["pname"], days=days, expires=exp), price, "wallet")
+        flash("Unlimited %s is ON until %s. Generate as many keys as you want, no balance is cut." % (o["pname"], fmt(exp)), "ok")
+        return redirect("/unlimited")
+    if not gw_is_ready():
+        flash("QR payment is not set up. Pay from your wallet.", "err")
+        return redirect("/unlimited")
+    try:
+        tid = start_payment(r["id"], price, "unl:%d:%d" % (oid, days))
+    except Exception as e:
+        flash("Could not create the QR: %s" % e, "err")
+        return redirect("/unlimited")
+    return redirect("/wallet/pay/%d" % tid)
+
+
+def _unl_parse_names(txt):
+    ids, bad = [], []
+    for nm in re.split(r"[,\s]+", (txt or "").strip()):
+        if not nm:
+            continue
+        row = q("SELECT id FROM resellers WHERE lower(username)=? AND deleted=0", (nm.lower(),), one=True)
+        (ids if row else bad).append(row["id"] if row else nm)
+    return ids, bad
+
+
+@app.route("/admin/unlimited", methods=["GET", "POST"])
+@admin_required
+def admin_unlimited():
+    if request.method == "POST":
+        f, a = request.form, request.form.get("action", "")
+        oid = int(num(f.get("offer_id")))
+        if a in ("create", "save"):
+            price, days = int(num(f.get("price"), 0)), int(num(f.get("days"), 0))
+            scope = f.get("scope") if f.get("scope") in ("all", "only", "except") else "all"
+            ids, bad = _unl_parse_names(f.get("names"))
+            if not (1 <= price <= 100000) or not (1 <= days <= 3650):
+                flash("Price must be 1-100000 and days 1-3650.", "err")
+                return redirect("/admin/unlimited")
+            if a == "create":
+                pid = int(num(f.get("product_id")))
+                if not q("SELECT 1 FROM products WHERE id=?", (pid,), one=True):
+                    flash("Choose a product.", "err")
+                    return redirect("/admin/unlimited")
+                oid = q("INSERT INTO unl_offers(product_id,price,days,enabled,scope,created) VALUES(?,?,?,?,?,?)",
+                        (pid, price, days, 1 if f.get("enabled") else 0, scope, int(time.time())), commit=True)
+            else:
+                q("UPDATE unl_offers SET price=?, days=?, enabled=?, scope=? WHERE id=?", (price, days, 1 if f.get("enabled") else 0, scope, oid), commit=True)
+            q("DELETE FROM unl_scope WHERE offer_id=?", (oid,), commit=True)
+            for i in set(ids):
+                q("INSERT OR IGNORE INTO unl_scope(offer_id,reseller_id) VALUES(?,?)", (oid, i), commit=True)
+            flash("Saved." + (" Not found (ignored): %s" % ", ".join(bad) if bad else ""), "ok" if not bad else "err")
+        elif a == "toggle":
+            q("UPDATE unl_offers SET enabled=1-enabled WHERE id=?", (oid,), commit=True)
+            flash("Done.", "ok")
+        elif a == "delete":
+            q("DELETE FROM unl_offers WHERE id=?", (oid,), commit=True)
+            q("DELETE FROM unl_scope WHERE offer_id=?", (oid,), commit=True)
+            flash("Offer deleted. Passes already bought keep running until they end.", "ok")
+        elif a == "revoke":
+            q("DELETE FROM unl_access WHERE reseller_id=? AND product_id=?", (int(num(f.get("rid"))), int(num(f.get("pid")))), commit=True)
+            flash("Pass removed.", "ok")
+        return redirect("/admin/unlimited")
+    now = int(time.time())
+    prods = q("SELECT id, name FROM products ORDER BY (CASE WHEN pos>0 THEN pos ELSE id END), id")
+    offers = []
+    for o in q("SELECT o.*, p.name pname FROM unl_offers o JOIN products p ON p.id=o.product_id ORDER BY o.id DESC"):
+        nm = q("SELECT r.username FROM unl_scope s JOIN resellers r ON r.id=s.reseller_id WHERE s.offer_id=? ORDER BY r.username", (o["id"],))
+        offers.append(dict(o=o, names=", ".join(x[0] for x in nm)))
+    live = [dict(rid=x["reseller_id"], pid=x["product_id"], user=x["username"], product=x["pname"], until=fmt(x["expires"]), paid=x["paid_total"])
+            for x in q("SELECT a.*, r.username, p.name pname FROM unl_access a JOIN resellers r ON r.id=a.reseller_id "
+                       "JOIN products p ON p.id=a.product_id WHERE a.expires>? ORDER BY a.expires DESC LIMIT 200", (now,))]
+    sales = [dict(user=x["username"], product=x["pname"], amount=x["amount"], days=x["days"], via=x["via"], ts=fmt(x["ts"]))
+             for x in q("SELECT s.*, r.username, p.name pname FROM unl_sales s JOIN resellers r ON r.id=s.reseller_id "
+                        "JOIN products p ON p.id=s.product_id ORDER BY s.id DESC LIMIT 30")]
+    return render_template("admin_unlimited.html", prods=prods, offers=offers, live=live, sales=sales, page="unlimited")
+
+
+_UNL_CSS = "<style>.ucard{border:1px solid var(--bd);border-radius:14px;padding:14px;margin:12px 0}.ucard h3{margin:0 0 6px}.ufl{display:flex;gap:10px;flex-wrap:wrap;align-items:center}</style>"
+
+TEMPLATES["unlimited.html"] = _UNL_CSS + r"""{% extends 'rbase.html' %}{% block c %}
+<h2 style="margin-top:14px">{{ic('bolt',24)}} Unlimited Pass</h2>
+<div class=mu>Pay once for a product and generate it <b>unlimited times for FREE</b> until the days end. Only that product is free; other products are charged as usual. After the pass ends the normal price is charged again.</div>
+<div class=bal><small>YOUR WALLET</small><b>{{r.balance|cur}}</b></div>
+{% for x in extra %}<div class=card><h3>{{x.product}} <span class="pill a">UNLIMITED ON</span></h3><div class=mu>Running until {{x.until}}</div></div>{% endfor %}
+{% for x in rows %}<div class=card><h3>{{x.product}} {% if x.active %}<span class="pill a">UNLIMITED ON</span>{% endif %}</h3>
+<div style="font-size:30px;font-weight:800">{{CURRENCY}}{{x.price|money}} <span class=mu style="font-size:15px">for {{x.days}} day{{'s' if x.days!=1}}</span></div>
+{% if x.active %}<div class=mu style="margin:4px 0">Running until {{x.until}}. Buying again adds {{x.days}} more days after that.</div>{% endif %}
+<form method=post action="/unlimited/buy" class=ufl style="margin-top:10px"><input type=hidden name=offer_id value="{{x.id}}">
+<button name=method value=wallet class=g {{'disabled' if r.balance < x.price}}>{{ic('wallet',18)}} Pay from wallet</button>
+{% if ready %}<button name=method value=qr>{{ic('qr',18)}} Pay by QR</button>{% endif %}</form>
+{% if r.balance < x.price %}<div class=hint>Wallet balance is lower than the price. <a href="/wallet">Add balance</a> or pay by QR.</div>{% endif %}</div>
+{% else %}{% if not extra %}<div class=card><div class=mu>No offer is available right now.</div></div>{% endif %}{% endfor %}
+{% endblock %}"""
+
+TEMPLATES["admin_unlimited.html"] = _UNL_CSS + r"""{% extends 'abase.html' %}{% block c %}<h2>{{ic('bolt',24)}} Unlimited Pass</h2>
+<p class=mu>Make any product unlimited for a price and a number of days. A buyer pays by wallet or QR and then gets <b>only that product</b> free (no balance cut) until the days end. Turn an offer OFF to hide it; passes already bought keep running.</p>
+<form class=card method=post><input type=hidden name=action value=create><h3>{{ic('plus',20)}} New offer</h3>
+<div class=ufl><label>Product<br><select name=product_id>{% for p in prods %}<option value="{{p.id}}">{{p.name}}</option>{% endfor %}</select></label>
+<label>Price ({{CURRENCY}})<br><input name=price type=number min=1 max=100000 step=1 required style="width:130px"></label>
+<label>Days<br><input name=days type=number min=1 max=3650 step=1 required style="width:100px"></label></div>
+<div class=ufl style="margin-top:10px"><label>Show to<br><select name=scope><option value=all>Everybody</option><option value=only>Only the accounts listed below</option><option value=except>Everybody EXCEPT the accounts listed below</option></select></label>
+<label style="display:flex;gap:8px;align-items:center"><input type=checkbox name=enabled value=1 checked style="width:auto"> ON</label></div>
+<p class=mu style="margin-top:10px">Usernames for the show/hide rule (comma or space separated, optional)</p><textarea name=names rows=2 style="width:100%" placeholder="user1, user2"></textarea>
+<button class=g style="margin-top:10px">{{ic('save')}} Create offer</button></form>
+{% for e in offers %}{% set o=e.o %}<form class=ucard method=post><input type=hidden name=offer_id value="{{o.id}}">
+<h3>{{o.pname}} <span class="pill {{'a' if o.enabled else 'e'}}">{{'ON' if o.enabled else 'OFF (hidden)'}}</span></h3>
+<div class=ufl><label>Price ({{CURRENCY}})<br><input name=price type=number min=1 max=100000 step=1 value="{{o.price|money}}" style="width:130px"></label>
+<label>Days<br><input name=days type=number min=1 max=3650 step=1 value="{{o.days}}" style="width:100px"></label>
+<label>Show to<br><select name=scope><option value=all {{'selected' if o.scope=='all'}}>Everybody</option><option value=only {{'selected' if o.scope=='only'}}>Only listed accounts</option><option value=except {{'selected' if o.scope=='except'}}>Everybody except listed</option></select></label>
+<label style="display:flex;gap:8px;align-items:center"><input type=checkbox name=enabled value=1 {{'checked' if o.enabled}} style="width:auto"> ON</label></div>
+<p class=mu style="margin-top:8px">Listed usernames</p><textarea name=names rows=2 style="width:100%">{{e.names}}</textarea>
+<div class=ufl style="margin-top:10px"><button name=action value=save class=g>{{ic('save')}} Save</button>
+<button name=action value=toggle class=o>{{'Hide (OFF)' if o.enabled else 'Show (ON)'}}</button>
+<button name=action value=delete class=o onclick="return confirm('Delete this offer? Passes already bought keep running.')">Delete</button></div></form>
+{% else %}<div class=card><div class=mu>No offers yet.</div></div>{% endfor %}
+<div class="card tw"><h3>Running passes ({{live|length}})</h3><table><tr><th>Account</th><th>Product</th><th>Until</th><th>Paid</th><th></th></tr>
+{% for x in live %}<tr><td><b>{{x.user}}</b></td><td>{{x.product}}</td><td>{{x.until}}</td><td>{{x.paid|cur}}</td>
+<td><form method=post style="display:inline" onsubmit="return confirm('Remove this pass?')"><input type=hidden name=action value=revoke><input type=hidden name=rid value="{{x.rid}}"><input type=hidden name=pid value="{{x.pid}}"><button class=o style="padding:3px 10px">Remove</button></form></td></tr>
+{% else %}<tr><td class=mu>None.</td></tr>{% endfor %}</table></div>
+<div class="card tw"><h3>Latest sales</h3><table><tr><th>Account</th><th>Product</th><th>Paid</th><th>Days</th><th>Via</th><th>Time</th></tr>
+{% for x in sales %}<tr><td>{{x.user}}</td><td>{{x.product}}</td><td>{{x.amount|cur}}</td><td>{{x.days}}</td><td>{{x.via|upper}}</td><td>{{x.ts}}</td></tr>
+{% else %}<tr><td class=mu>None.</td></tr>{% endfor %}</table></div>{% endblock %}"""
+# the <style> must sit INSIDE the block, so move it there
+for _n in ("unlimited.html", "admin_unlimited.html"):
+    _t = TEMPLATES[_n]
+    _t = _t.replace(_UNL_CSS, "", 1).replace("{% block c %}", "{% block c %}" + _UNL_CSS, 1)
+    TEMPLATES[_n] = _t
+
+# menu links
+_patch_tpl("rbase.html", """<a href="/wallet" class="{{'on' if page=='wallet'}}">{{ic('wallet')}} Add Balance</a>""",
+           """<a href="/wallet" class="{{'on' if page=='wallet'}}">{{ic('wallet')}} Add Balance</a>
+{% if unl_menu(r) %}<a href="/unlimited" class="{{'on' if page=='unlimited'}}">{{ic('bolt')}} Unlimited</a>{% endif %}""")
+_patch_tpl("abase.html", """<a href="/admin/subs" class="{{'on' if page=='subs'}}">Sub-Resellers</a>""",
+           """<a href="/admin/subs" class="{{'on' if page=='subs'}}">Sub-Resellers</a><a href="/admin/unlimited" class="{{'on' if page=='unlimited'}}">Unlimited</a>""")
+# generate page: show UNLIMITED instead of the price for a running pass
+_patch_tpl("generate.html", "x.name.toUpperCase()+' - '+CU+x.price", "x.name.toUpperCase()+' - '+(x.unl?'UNLIMITED (FREE)':CU+x.price)")
+# payment page texts for a paid pass
+_wp2 = TEMPLATES["wallet_pay.html"]
+_wp2 = _wp2.replace("{{'Full Reseller Upgrade' if t.purpose=='upgrade' else 'Add wallet balance'}}",
+                    "{{'Full Reseller Upgrade' if t.purpose=='upgrade' else 'Unlimited Pass' if t.purpose.startswith('unl:') else 'Add wallet balance'}}")
+_wp2 = _wp2.replace("{{'/upgrade' if t.purpose=='upgrade' else '/wallet'}}", "{{'/upgrade' if t.purpose=='upgrade' else '/unlimited' if t.purpose.startswith('unl:') else '/wallet'}}")
+_wp2 = _wp2.replace("{% if t.purpose=='upgrade' %} to become a reseller{% else %} to add it to your wallet{% endif %}",
+                    "{% if t.purpose=='upgrade' %} to become a reseller{% elif t.purpose.startswith('unl:') %} to start your Unlimited Pass{% else %} to add it to your wallet{% endif %}")
+_wp2 = _wp2.replace("{% if t.purpose=='upgrade' %}<h3 style=\"justify-content:center\">You are a Reseller now</h3>",
+                    "{% if t.purpose.startswith('unl:') %}<h3 style=\"justify-content:center\">Unlimited Pass is ON</h3><div class=mu>Payment verified. That product is free for you until the days end.</div><a class=btn href=\"/generate\" style=\"margin-top:12px\">{{ic('bolt',18)}} Generate keys</a>{% elif t.purpose=='upgrade' %}<h3 style=\"justify-content:center\">You are a Reseller now</h3>")
+TEMPLATES["wallet_pay.html"] = _wp2
+
 
 
 app.jinja_env.loader = DictLoader(TEMPLATES)
