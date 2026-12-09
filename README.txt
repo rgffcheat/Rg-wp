@@ -1,3 +1,12 @@
+---- LATEST: PAYTM = YOUR PAYMENT GATEWAY (URL + API token), direct Paytm removed, FamPay unchanged ----
+Admin > Gateway > Payment System: ON account OFF / Paytm / FamPay.
+  Paytm: Gateway URL (e.g. http://paygatway.shop) + API token (gateway site -> API Keys). Paytm MID / UPI ID / shop name are saved ONCE on the gateway site.
+  Save & Connect checks the token + that Paytm is enabled on the gateway and shows a Rs 1 test QR (never credited).
+  Add Balance / Full Reseller Upgrade / Unlimited pass by QR: site calls POST /api/v1/payment/create, shows the QR from upi_uri, polls GET /api/v1/payment/status/<order>, credits ONLY on SUCCESS + exact amount.
+  Old saved Paytm (MID) settings are ignored; enter URL + token once. Reseller bots (rgbot/) have the same Paytm Gateway option in their own Settings.
+Also fixed in rgbot/web.py: "Session expired or bad request" (session key is now kept in the database).
+Files changed: sitepay.py, app.py, rgbot/paysys.py, rgbot/web.py, rgbot/db.py. IMPORTANT: upload the new rgbot code in Admin > Bots > Bot code (tick restart running bots).
+
 ---- v19 part 15: UNLIMITED PASS (one product, price + days) ----
 Admin > Unlimited: choose a product, set the price and the days, press Create. A reseller/user opens "Unlimited" in the menu and pays by WALLET or by QR (same QR system as Add Balance).
 While the pass runs: that ONE product costs 0 (any quantity, panel + API + reseller bots), every other product is charged as normal. When the days end the normal price is charged again by itself.

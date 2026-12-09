@@ -1,11 +1,9 @@
 """
-WEBSITE PAYMENT SYSTEM  (built in - same system as the RG bot: no gateway server, no API token, no webhook)
+WEBSITE PAYMENT SYSTEM
 
-Two accounts, ONE of them is ON at a time (Admin > Gateway):
-
-  PAYTM    Merchant ID (MID) + UPI ID + Shop name.   NO Merchant Key.
-           QR = a UPI link made locally from your UPI ID / shop name, the order id travels inside the link (tr=).
-           Payment is verified with Paytm's merchant status lookup (MID + order id) -> TXN_SUCCESS + exact amount.
+  PAYTM    through YOUR payment gateway website: Gateway URL + API token (Admin > Gateway). Paytm MID / UPI ID / shop name
+           are saved once on the gateway site. QR = upi_uri returned by the gateway; the site polls the gateway status and
+           credits only on SUCCESS with the exact amount. (stored as provider 'paytm', ps_active = 'paytm')
 
   FAMPAY   Gmail + 16-letter Gmail App Password + UPI ID + Shop name.
            QR = UPI link from your FamPay UPI ID. The payment is detected from the "money received" e-mail in that
@@ -15,7 +13,7 @@ Two accounts, ONE of them is ON at a time (Admin > Gateway):
 
 Settings (table `settings`, same as everything else on the site):
   ps_active   '' | 'paytm' | 'fampay'
-  ps_pt_mid, ps_pt_upi, ps_pt_shop
+  ps_gw_url, ps_gw_token   (Paytm gateway)
   ps_fp_gmail, ps_fp_pw, ps_fp_upi, ps_fp_shop
   ps_minutes  how long a QR is valid (default 5)
   ps_connected '1' after a successful "Save & Connect"
@@ -52,8 +50,8 @@ def _q(*a, **kw):
 def active():
     """'paytm' | 'fampay' | '' - the ON one, only if its details are complete"""
     a = _g("ps_active")
-    if a == "paytm" and _g("ps_pt_mid") and UPI_RE.match(_g("ps_pt_upi")):
-        return "paytm"
+    if a in ("paytm", "gateway") and _gw_base() and _g("ps_gw_token"):
+        return "paytm"                                  # "paytm" = Paytm through your gateway (URL + API token)
     if a == "fampay" and GMAIL_RE.match(_g("ps_fp_gmail")) and len(_pw()) == 16 and UPI_RE.match(_g("ps_fp_upi")):
         return "fampay"
     return ""
@@ -76,7 +74,7 @@ def minutes():
 
 
 def shop():
-    k = "ps_fp_shop" if active() == "fampay" else "ps_pt_shop"
+    k = "ps_fp_shop"
     b = ""
     try:
         b = _H["brand"]() if _H["brand"] else ""
@@ -91,8 +89,9 @@ def status_line():
     return a, err
 
 
-# ------------------------------------------------------------------ PAYTM (MID + UPI ID, no key)
-_pt_sem = threading.Semaphore(6)          # at most 6 Paytm calls at the same time
+# ------------------------------------------------------------------ PAYTM through YOUR payment gateway (Server URL + API token)
+# Paytm MID / UPI ID / shop name are saved on the gateway site. The website only needs  URL + API token.
+# API: POST /api/v1/payment/create , GET /api/v1/payment/status/<order id> , GET /api/v1/account , GET /api/v1/gateways
 _pt_gap = {}                              # order id -> last check time
 _tl = threading.local()
 
@@ -104,29 +103,50 @@ def _http():
     return s
 
 
-def _pt_new_order_id():
-    return "PTM" + datetime.now(timezone.utc).strftime("%Y%m%d%H%M%S") + "".join(random.choice("0123456789") for _ in range(4))
+def _gw_base():
+    u = _g("ps_gw_url").rstrip("/")
+    return u if re.match(r"^https?://[^\s/]+", u) else ""
 
 
-def _pt_status_raw(mid, order_id):
-    qs = json.dumps({"MID": mid, "ORDERID": order_id}, separators=(",", ":"))
-    with _pt_sem:
-        r = _http().get("https://securegw.paytm.in/merchant-status/getTxnStatus", params={"JsonData": qs},
-                        headers={"User-Agent": "Mozilla/5.0"}, timeout=10)
-    r.raise_for_status()
-    return r.json()
+def _gw_call(method, path, body=None, timeout=(6, 20)):
+    hdr = {"X-API-Key": _g("ps_gw_token"), "Accept": "application/json", "User-Agent": "ResellerSite/1.0"}
+    try:
+        if method == "POST":
+            r = _http().post(_gw_base() + path, json=body or {}, headers=hdr, timeout=timeout)
+        else:
+            r = _http().get(_gw_base() + path, headers=hdr, timeout=timeout)
+    except requests.RequestException as e:
+        raise RuntimeError("Cannot reach your gateway: " + str(e)[:90])
+    try:
+        j = r.json()
+    except ValueError:
+        j = None
+    if not isinstance(j, dict):
+        raise RuntimeError("Gateway sent a page instead of data (HTTP %d) - check the Gateway URL." % r.status_code)
+    if r.status_code == 401:
+        raise RuntimeError("Invalid API token (gateway said 401).")
+    if r.status_code == 403:
+        raise RuntimeError("Gateway: " + str(j.get("error") or "forbidden (plan does not include Paytm / limit reached)")[:120])
+    if r.status_code >= 400:
+        raise RuntimeError("Gateway error %d: %s" % (r.status_code, str(j.get("error") or j.get("message") or "")[:120]))
+    return j
 
 
 def _pt_create(order_id, amount):
-    oid = _pt_new_order_id()
-    uri = (f"upi://pay?pa={quote(_g('ps_pt_upi'))}&pn={quote(shop())}&am={float(amount):.2f}&cu=INR"
-           f"&tr={oid}&tn={quote('Order ' + oid)}")
-    return oid, uri
+    """-> (gateway pay id, upi uri, pay_amount, payment_url)"""
+    amt = round(float(amount), 2)
+    j = _gw_call("POST", "/api/v1/payment/create", {"amount": amt, "order_id": order_id, "gateway": "paytm"})
+    if not j.get("success"):
+        raise RuntimeError(str(j.get("error") or "gateway refused")[:120])
+    uri, purl = j.get("upi_uri") or "", j.get("payment_url") or ""
+    if not uri and not purl:
+        raise RuntimeError("Gateway sent no QR / payment link - is Paytm set up and enabled on the gateway site?")
+    return str(j.get("pay_id") or order_id), uri, round(float(j.get("amount") or amt), 2), purl
 
 
 def _pt_check(t):
     now = time.time()
-    oid = t["ref"]
+    oid = t["order_id"]
     if not oid:
         return None
     if now - _pt_gap.get(oid, 0) < 2:
@@ -135,21 +155,21 @@ def _pt_check(t):
     if len(_pt_gap) > 3000:
         _pt_gap.clear()
     try:
-        b = _pt_status_raw(_g("ps_pt_mid"), oid)
+        j = _gw_call("GET", "/api/v1/payment/status/" + quote(oid, safe=""), timeout=(5, 12))
         STATE["pt_err"] = ""
     except Exception as e:
-        STATE["pt_err"] = str(e)[:100]
+        STATE["pt_err"] = str(e)[:150]
         return None
-    if str(b.get("STATUS", "")) != "TXN_SUCCESS":
+    if str(j.get("status", "")).upper() != "SUCCESS":
         return None
     want = Decimal(str(t["pay_amount"] or t["amount"])).quantize(Decimal("0.01"))
     try:
-        got = Decimal(str(b.get("TXNAMOUNT", "0"))).quantize(Decimal("0.01"))
+        got = Decimal(str(j.get("amount", "0"))).quantize(Decimal("0.01"))
     except Exception:
         return None
     if got != want:                       # paid a different amount: never auto-complete
         return None
-    utr = str(b.get("BANKTXNID") or b.get("TXNID") or "").strip()
+    utr = str(j.get("transaction_id") or "").strip()
     return {"utr": utr or ("PT:" + oid), "amount": float(t["amount"])}
 
 
@@ -347,8 +367,9 @@ def create(order_id, amount):
     now = int(time.time())
     exp = now + minutes() * 60
     if a == "paytm":
-        oid, uri = _pt_create(order_id, amount)
-        return dict(ref=oid, pay_uri=uri, qr_url="", app_pay=1, checkout="", exp=exp, pay_amount=round(float(amount), 2))
+        pid, uri, pay_amt, purl = _pt_create(order_id, amount)
+        _q("UPDATE topups SET pay_amount=? WHERE order_id=?", (pay_amt, order_id), commit=True)
+        return dict(ref=pid, pay_uri=uri, qr_url="", app_pay=1 if uri else 0, checkout="" if uri else purl, exp=exp, pay_amount=pay_amt)
     with _alloc_lock:
         base = int((Decimal(str(amount)) * 100).to_integral_value())
         paise = _fp_alloc(base, order_id)
@@ -368,7 +389,7 @@ def check(t):
             return _pt_check(t)
         if a == "fampay" and t["provider"] == "fampay":
             return _fp_check(t)
-        if t["provider"] == "paytm" and _g("ps_pt_mid"):          # QR made earlier, account switched meanwhile: still check it
+        if t["provider"] == "paytm" and _gw_base() and _g("ps_gw_token"):          # QR made earlier, account switched meanwhile: still check it
             return _pt_check(t)
         if t["provider"] == "fampay" and GMAIL_RE.match(_g("ps_fp_gmail")) and len(_pw()) == 16:
             return _fp_check(t)
@@ -380,18 +401,25 @@ def check(t):
 def connect_test():
     """'Save & Connect' button. Returns (ok, message, uri_for_test_qr)."""
     a = _g("ps_active")
-    if a == "paytm":
-        if not _g("ps_pt_mid"):
-            return False, "Paytm: enter the Merchant ID (MID).", ""
-        if not UPI_RE.match(_g("ps_pt_upi")):
-            return False, "Paytm: enter a valid UPI ID (name@paytm).", ""
+    if a in ("paytm", "gateway"):
+        if not _gw_base():
+            return False, "Enter the Gateway URL (for example http://paygatway.shop).", ""
+        if not _g("ps_gw_token"):
+            return False, "Paste the API token (gateway site -> API Keys).", ""
         try:
-            b = _pt_status_raw(_g("ps_pt_mid"), "TESTCONN0001")
+            acc = _gw_call("GET", "/api/v1/account")
+            gws = _gw_call("GET", "/api/v1/gateways")
         except Exception as e:
-            return False, "Cannot reach Paytm: " + str(e)[:120], ""
-        _, uri = _pt_create("TEST", 1)
-        return True, (f"Paytm reached (reply: {b.get('RESPCODE', '')} {str(b.get('RESPMSG', ''))[:60]}). "
-                      f"UPI {_g('ps_pt_upi')}. Now make a Rs 1 test payment to confirm."), uri
+            return False, str(e)[:200], ""
+        me = {x.get("gateway"): x for x in (gws.get("gateways") or []) if isinstance(x, dict)}.get("paytm")
+        if not me or not me.get("enabled"):
+            return False, ("Gateway reached (account %s) but Paytm is not set up / not enabled on it. "
+                           "Open the gateway site -> Gateways -> Paytm -> save -> Enable.") % acc.get("username", "?"), ""
+        try:
+            _p, uri, _a, purl = _pt_create("TEST" + "".join(random.choice("0123456789") for _ in range(8)), 1)
+        except Exception as e:
+            return False, str(e)[:200], ""
+        return True, "Gateway connected - account %s - Paytm is ON. Scan the Rs 1 test QR to confirm (never credited)." % acc.get("username", "?"), uri or purl
     if a == "fampay":
         if not GMAIL_RE.match(_g("ps_fp_gmail")):
             return False, "FamPay: enter your Gmail.", ""

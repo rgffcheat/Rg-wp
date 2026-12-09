@@ -1283,7 +1283,7 @@ def wallet_amounts():
 _HTTP = requests.Session()
 
 
-# ---- BUILT-IN PAYMENT SYSTEM (sitepay.py): Paytm = MID + UPI ID, FamPay = Gmail + 16-letter app password + UPI ID.
+# ---- PAYMENT SYSTEM (sitepay.py): Paytm = your gateway (URL + API token), FamPay = Gmail + 16-letter app password + UPI ID.
 # No API, no gateway link, no token, no webhook. Admin > Gateway: fill the account, choose which one is ON, Save & Connect.
 import sitepay  # noqa: E402
 sitepay.init(lambda k, d="": get_setting(k, d), lambda *a, **kw: q(*a, **kw), lambda: brand_name())
@@ -3835,9 +3835,14 @@ def admin_gateway():
         if a == "save_ps":                              # save the accounts, then test them (Save & Connect)
             on = f.get("ps_active", "")
             set_setting("ps_active", on if on in ("paytm", "fampay") else "")
-            for k, mx in (("ps_pt_mid", 60), ("ps_pt_upi", 80), ("ps_pt_shop", 60), ("ps_fp_gmail", 120), ("ps_fp_upi", 80), ("ps_fp_shop", 60)):
+            for k, mx in (("ps_gw_url", 200), ("ps_fp_gmail", 120), ("ps_fp_upi", 80), ("ps_fp_shop", 60)):
                 if k in f:
                     set_setting(k, f.get(k, "").strip()[:mx])
+            u0 = get_setting("ps_gw_url", "").strip().rstrip("/")
+            if u0 and not u0.startswith(("http://", "https://")):
+                set_setting("ps_gw_url", "https://" + u0)
+            if f.get("ps_gw_token", "").strip():        # empty = keep the saved token
+                set_setting("ps_gw_token", f["ps_gw_token"].strip()[:200])
             if f.get("ps_fp_pw", "").strip():           # empty = keep the saved password
                 set_setting("ps_fp_pw", "".join(f["ps_fp_pw"].split())[:40])
             try:
@@ -3853,8 +3858,8 @@ def admin_gateway():
     ps_on, ps_err = sitepay.status_line()
     pw_saved = bool("".join(get_setting("ps_fp_pw").split()))
     return render_template("admin_gateway.html", ps_on=ps_on, ps_err=ps_err, ps_conn=get_setting("ps_connected") == "1", ps_pw_saved=pw_saved,
-                           ps_active=get_setting("ps_active"), ps_pt_mid=get_setting("ps_pt_mid"), ps_pt_upi=get_setting("ps_pt_upi"),
-                           ps_pt_shop=get_setting("ps_pt_shop"), ps_fp_gmail=get_setting("ps_fp_gmail"), ps_fp_upi=get_setting("ps_fp_upi"),
+                           ps_active=("paytm" if get_setting("ps_active") == "gateway" else get_setting("ps_active")), ps_gw_url=get_setting("ps_gw_url"),
+                           ps_gw_tok_saved=bool(get_setting("ps_gw_token").strip()), ps_fp_gmail=get_setting("ps_fp_gmail"), ps_fp_upi=get_setting("ps_fp_upi"),
                            ps_fp_shop=get_setting("ps_fp_shop"), ps_minutes=sitepay.minutes(),
                            test=test, tops=tops, amounts=", ".join(str(x) for x in wallet_amounts()), active=gw_active(),
                            upgrade_price=upgrade_price(),
@@ -5553,15 +5558,14 @@ if _a in _t2 and "/admin/feedback" not in _t2:
 
 # ---- built-in payment system: Admin > Gateway page (Paytm MID + UPI / FamPay Gmail + app password + UPI), same as the RG bot
 _GW_NEW = """<div class=card><h3>{{ic('qr',20)}} Payment System <span class="pill {{'g' if ps_conn and ps_on else 'e'}}">{{ (ps_on|upper ~ ' ON') if ps_conn and ps_on else 'Not connected' }}</span></h3>
-<p class=mu>Built into the website &mdash; no API, no gateway link, no token, no webhook. Fill the account, choose which one is <b>ON</b>, press <b>Save &amp; Connect</b>. The QR is made from the ON account, the payment is detected automatically and the balance is added at once.</p>
+<p class=mu>Paytm works through your gateway (URL + API token); FamPay is built in. Fill the account, choose which one is <b>ON</b>, press <b>Save &amp; Connect</b>. The QR is made from the ON account, the payment is detected automatically and the balance is added at once.</p>
 {% if ps_err %}<div class="flash err">{{ps_err}}</div>{% endif %}
 <form method=post autocomplete=off><input type=hidden name=action value=save_ps>
 <p class=mu>ON account (the QR is created from this one)</p>
 <select name=ps_active style="width:100%"><option value="" {{'selected' if ps_active not in ('paytm','fampay')}}>OFF</option><option value=paytm {{'selected' if ps_active=='paytm'}}>Paytm ON</option><option value=fampay {{'selected' if ps_active=='fampay'}}>FamPay ON</option></select>
-<p class=mu style="margin-top:16px"><b>PAYTM</b> &mdash; Merchant ID + UPI ID (no key needed)</p>
-<p class=mu>Paytm Merchant ID (MID)</p><input name=ps_pt_mid value="{{ps_pt_mid}}" autocomplete=off autocapitalize=off style="width:100%">
-<p class=mu style="margin-top:10px">Paytm UPI ID</p><input name=ps_pt_upi value="{{ps_pt_upi}}" placeholder="name@paytm" autocomplete=off autocapitalize=off style="width:100%">
-<p class=mu style="margin-top:10px">Paytm shop name</p><input name=ps_pt_shop value="{{ps_pt_shop}}" placeholder="shown to the customer in the UPI app" autocomplete=off style="width:100%">
+<p class=mu style="margin-top:16px"><b>PAYTM</b> &mdash; your payment gateway: URL + API token only (Paytm MID / UPI ID / shop name are saved on the gateway site)</p>
+<p class=mu>Gateway URL</p><input name=ps_gw_url value="{{ps_gw_url}}" placeholder="http://paygatway.shop" autocomplete=off autocapitalize=off style="width:100%">
+<p class=mu style="margin-top:10px">API token{% if ps_gw_tok_saved %} &mdash; saved. Leave empty to keep it.{% endif %}</p><input name=ps_gw_token type=password placeholder="paste the API key" autocomplete=new-password style="width:100%">
 <p class=mu style="margin-top:16px"><b>FAMPAY</b> &mdash; Gmail + 16-letter app password + UPI ID</p>
 <p class=mu>FamPay Gmail</p><input name=ps_fp_gmail value="{{ps_fp_gmail}}" placeholder="you@gmail.com" autocomplete=off autocapitalize=off style="width:100%">
 <p class=mu style="margin-top:10px">Gmail App Password (16 letters){% if ps_pw_saved %} &mdash; saved. Leave empty to keep it.{% endif %}</p><input name=ps_fp_pw type=password placeholder="xxxx xxxx xxxx xxxx" autocomplete=new-password style="width:100%">
@@ -5570,7 +5574,7 @@ _GW_NEW = """<div class=card><h3>{{ic('qr',20)}} Payment System <span class="pil
 <p class=mu style="margin-top:16px"><b>Timer</b></p>
 <p class=mu>Payment valid for (minutes)</p><input name=ps_minutes value="{{ps_minutes}}" inputmode=numeric style="width:120px">
 <button class=g style="margin-top:14px">{{ic('save')}} Save &amp; Connect</button>
-<p class=hint>Paytm: the site asks Paytm about the order (MID + order id) and credits only on TXN_SUCCESS with the exact amount. FamPay: the site reads the &ldquo;money received&rdquo; mail in the Gmail (IMAP must be ON), only real FamPay mails count, and every open order gets its own amount (a few paise are added when two orders would have the same amount). Many payments at the same time are fine.</p></form>
+<p class=hint>Paytm: the site creates the QR through your gateway, asks the gateway about the order and credits only on SUCCESS with the exact amount. FamPay: the site reads the &ldquo;money received&rdquo; mail in the Gmail (IMAP must be ON), only real FamPay mails count, and every open order gets its own amount (a few paise are added when two orders would have the same amount). Many payments at the same time are fine.</p></form>
 <form method=post style="margin-top:10px;display:flex;gap:10px;flex-wrap:wrap"><input type=hidden name=action value=set_ps>
 <button name=gw value=paytm class="{{'g' if ps_active=='paytm' else 'o'}}">Paytm {{'&#9679; ON' if ps_active=='paytm' else 'OFF'}}</button>
 <button name=gw value=fampay class="{{'g' if ps_active=='fampay' else 'o'}}">FamPay {{'&#9679; ON' if ps_active=='fampay' else 'OFF'}}</button>
