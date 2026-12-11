@@ -1,3 +1,17 @@
+---- PART 1b (v20.1): PER-PRODUCT % ON EACH RESELLER / USER PROFILE ----
+Admin > Resellers (or Users) > open an account: the old "Custom Prices" table is replaced by one box per PRODUCT.
+In each box: type a % and press Raise / Lower = every plan of that product changes for THIS account only (calculated from the price he pays now). Reset = back to normal prices.
+Or type an exact price in a plan's box and press Save (empty box = normal price). Each plan shows Normal price, what he pays now, and a red LOSS mark when it is below the provider price (Telegram alert is sent too).
+Also works for USER accounts. Sub-resellers follow their parent's price, so change the parent instead.
+Files changed: adminplus.py, app.py.
+
+---- PART 1 (v20): PRICE CONTROL + ADMIN DEVICES ----
+Admin > Price Control: change prices by % (plus = raise, minus = lower) for ALL products or ONE product, for EVERYBODY (reseller price / user price / both) or for ONE reseller/user (saved as his own price, others untouched). Preview first (shows LOSS marks), then Apply.
+Below-provider-price alert: any price lower than the provider cost (Tahir / VIP SELLER HUB) is shown in red on the page and sent to your Telegram (checked every 20 min and right after every change; sent only when the list changes).
+Admin > Devices: every admin browser with device name, IP, login time, number of logins, last used. Remove = logged out at once and needs your approval again; Block = stopped for good; "Remove all other devices".
+Also fixed: a user's special (custom) price is now respected on the user price too.
+Files changed: adminplus.py (NEW), app.py. New columns/tables are created automatically.
+
 ---- LATEST: PAYTM = YOUR PAYMENT GATEWAY (URL + API token), direct Paytm removed, FamPay unchanged ----
 Admin > Gateway > Payment System: ON account OFF / Paytm / FamPay.
   Paytm: Gateway URL (e.g. http://paygatway.shop) + API token (gateway site -> API Keys). Paytm MID / UPI ID / shop name are saved ONCE on the gateway site.

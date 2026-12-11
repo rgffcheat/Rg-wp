@@ -487,7 +487,8 @@ def price_for(rid, plan):
     """(price, custom?)  USER accounts always pay the user price; sub-resellers pay their parent's price + markup;
     resellers pay custom price or reseller price."""
     if role_of(rid) == "user":
-        return (user_price_of(plan), False)
+        cpu = q("SELECT price FROM custom_prices WHERE reseller_id=? AND plan_id=?", (rid, plan["id"]), one=True)
+        return (cpu["price"], True) if cpu else (user_price_of(plan), False)
     rr = q("SELECT parent_id FROM resellers WHERE id=?", (rid,), one=True)
     if rr and rr["parent_id"]:
         base = parent_price(rr["parent_id"], plan["id"], plan["price"])
@@ -1070,7 +1071,7 @@ def catalog(rid, with_unl=False):
     stock = {r[0]: r[1] for r in q("SELECT plan_id, COUNT(*) FROM stock WHERE used=0 GROUP BY plan_id")}
     me_ = q("SELECT parent_id FROM resellers WHERE id=?", (rid,), one=True)
     par = int(me_["parent_id"] or 0) if (me_ and not user) else 0          # sub-reseller: price = parent's price + his markup
-    custom = {} if user else {r[0]: r[1] for r in q("SELECT plan_id, price FROM custom_prices WHERE reseller_id=?", (par or rid,))}
+    custom = {r[0]: r[1] for r in q("SELECT plan_id, price FROM custom_prices WHERE reseller_id=?", (par or rid,))}
     rules = sub_rules(rid) if par else {}
     sub_hid = {r[0] for r in q("SELECT product_id FROM sub_hidden WHERE child_id=?", (rid,))} if par else set()
     unl_set = set(unl_map(rid)) if with_unl else set()          # products this account has UNLIMITED access to right now
@@ -1086,7 +1087,7 @@ def catalog(rid, with_unl=False):
             if pl["mode"] == "provider" and (src not in ("tahir", "vsh") or not en.get(src, True)) and not stock.get(pl["id"], 0):
                 continue
             if user:
-                price, cst = user_price_of(pl), False
+                price, cst = (custom[pl["id"]], True) if pl["id"] in custom else (user_price_of(pl), False)
             elif par:
                 price, cst = sub_apply(custom.get(pl["id"], pl["price"]), rules, pl["id"], p["id"]), False
             elif pl["id"] in custom:
@@ -1182,7 +1183,8 @@ def buy(rid, plan_id, via="panel"):
             raise ValueError("This product is hidden by the administrator and cannot be purchased.")
         parent_id, margin = 0, 0.0
         if (r["role"] or "reseller") == "user":
-            price = user_price_of(pl)
+            cpu = c.execute("SELECT price FROM custom_prices WHERE reseller_id=? AND plan_id=?", (rid, plan_id)).fetchone()
+            price = cpu["price"] if cpu else user_price_of(pl)
         elif int(r["parent_id"] or 0):                       # sub-reseller: parent's price + the markup his parent set
             parent_id = int(r["parent_id"])
             if c.execute("SELECT 1 FROM sub_hidden WHERE child_id=? AND product_id=?", (rid, pl["product_id"])).fetchone():
@@ -1596,6 +1598,41 @@ def reseller_only(f):
     return w
 
 
+def _adm_dev_ok():
+    """Part 1: a device that the admin REMOVED (or that is not approved) is logged out on its next click."""
+    try:
+        if not (tg_token() and tg_admin()):
+            return True                                   # device system not set up yet
+        dev = request.cookies.get("rgd", "")
+        d = q("SELECT id, status, last_login FROM adm_devices WHERE dev_id=?", (dev,), one=True) if dev else None
+        if not (d and d["status"] == "approved"):
+            return False
+        if not d["last_login"]:                           # device approved before this update: start its login history now
+            n_ = int(time.time())
+            q("UPDATE adm_devices SET last_login=?, first_login=?, logins=1 WHERE id=?", (n_, n_, d["id"]), commit=True)
+        return True
+    except Exception:
+        return True
+
+
+def adm_mark_login(force=False):
+    """Remember WHEN this device logged in as admin (shown in Admin > Devices)."""
+    try:
+        dev = request.cookies.get("rgd", "")
+        if not re.fullmatch(r"[0-9a-f]{32}", dev or ""):
+            return
+        n_ = int(time.time())
+        d = q("SELECT * FROM adm_devices WHERE dev_id=?", (dev,), one=True)
+        if d:
+            q("UPDATE adm_devices SET last_login=?, first_login=COALESCE(first_login,?), logins=COALESCE(logins,0)+1, last_seen=?"
+              + (", status='approved'" if force else "") + " WHERE id=?", (n_, n_, n_, d["id"]), commit=True)
+        elif force:
+            q("INSERT INTO adm_devices(dev_id,label,ip,status,created,decided,last_seen,last_login,first_login,logins) VALUES(?,?,?,?,?,?,?,?,?,1)",
+              (dev, ua_label(request.headers.get("User-Agent", "")), request.remote_addr, "approved", n_, n_, n_, n_, n_), commit=True)
+    except Exception as e:
+        print("[devices] mark login failed:", e)
+
+
 def admin_required(f):
     from functools import wraps
 
@@ -1605,6 +1642,10 @@ def admin_required(f):
             session.pop("admin", None)                    # keep a half-finished login (adm_pre) alive
             session.pop("admin_ts", None)
             return redirect("/admin/wait" if admin_pre() else "/admin/login")
+        if not _adm_dev_ok():                             # device removed / blocked by the admin -> logged out now
+            session.pop("admin", None)
+            session.pop("admin_ts", None)
+            return redirect("/admin/login")
         return f(*a, **k)
     return w
 
@@ -2222,6 +2263,7 @@ def admin_enter():
     session["admin"] = True
     session["admin_ts"] = int(time.time())
     set_setting("adm_linked", "1")
+    adm_mark_login()
 
 
 def admin_next_step(fresh=False, dev=None):
@@ -2349,6 +2391,7 @@ def _old_admin_verify():
             session.clear()
             session["admin"] = True
             session["admin_ts"] = int(time.time())
+            adm_mark_login(force=True)
             try:
                 bot.send(tg_admin(), "<blockquote>\U0001F513 <b>ADMIN LOGIN</b></blockquote>\n\U0001F4F1 %s\n\U0001F310 IP: <code>%s</code>\n\U0001F552 %s"
                          % (esc(ua_label(request.headers.get("User-Agent", ""))), esc(ip), fmt(time.time())), what="admin login alert")
@@ -3782,7 +3825,9 @@ def admin_reseller(rid):
             return admin_account_action(rid, a)
         return redirect("/admin/reseller/%d" % rid)
     cat = catalog(rid)
-    return render_template("admin_reseller.html", r=r, cat=cat, seen=seen_unlinked(), page="resellers")
+    pinfo = {x["id"]: dict(cost=float(x["cost"] or 0), norm=float(user_price_of(x) if r["role"] == "user" else x["price"] or 0))
+             for x in q("SELECT * FROM plans")}
+    return render_template("admin_reseller.html", r=r, cat=cat, pinfo=pinfo, seen=seen_unlinked(), page="resellers")
 
 
 @app.route("/admin/gateway", methods=["GET", "POST"])
@@ -5992,6 +6037,12 @@ import resetrelay  # noqa: E402
 resetrelay.setup(app, q=q, get_setting=get_setting, set_setting=set_setting,
                  reseller_required=reseller_required, admin_required=admin_required, api_guard=api_guard,
                  notify_admin=_bm_notify_admin, esc=esc, tz_offset=TZ_OFFSET)
+
+# ---- PART 1: Price Control (% per product / per account + below-cost alert) and Admin Devices (login time, remove = logout)
+import adminplus  # noqa: E402
+adminplus.setup(app, q=q, db=db, get_setting=get_setting, set_setting=set_setting, admin_required=admin_required,
+                user_price_of=user_price_of, price_for=price_for, esc=esc,
+                tg_send=lambda text: (bot.send(tg_admin(), text, what="price alert") if tg_admin() else None))
 
 if __name__ == "__main__":
     app.run(host="0.0.0.0", port=int(os.environ.get("PORT", 5000)))
