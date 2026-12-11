@@ -215,11 +215,17 @@ Uploaded code is used before the GitHub folder, and it is inside "Backup all bot
 <form method=post action="/admin/bots/{{b.instance_id}}/delete" onsubmit="return confirm('DELETE this bot and its whole database? This cannot be undone.')"><button class=r>{{ic('x',16)}} Delete</button></form></div>
 <form method=post action="/admin/bots/{{b.instance_id}}/db" enctype=multipart/form-data class=row style="margin-top:10px;gap:8px;flex-wrap:wrap" onsubmit="return confirm('Replace this bot database with the uploaded one? The bot restarts. A safety copy of the old database is kept.')">
 <span class=mu>Add / restore database (.db or .zip):</span><input type=file name=file accept=".db,.sqlite,.sqlite3,.zip" required><button class=o>Upload</button></form>
+<form method=post action="/admin/bots/{{b.instance_id}}/code" enctype=multipart/form-data class=row style="margin-top:10px;gap:8px;flex-wrap:wrap">
+<span class=mu>Code of THIS bot only ({{'own code' if b.instance_id in own else 'common code'}}):</span><input type=file name=file accept=".zip" required><button class=g>Upload &amp; Run</button>
+<a href="/admin/bots/{{b.instance_id}}/code.download"><button type=button class=o>Download code</button></a></form>
 {% else %}
 <div class=row style="margin-top:12px"><form method=post action="/admin/bots/{{b.instance_id}}/delete" onsubmit="return confirm('Delete this old bot?')"><button class=r>{{ic('x',16)}} Delete</button></form></div>
 {% endif %}
 </div>
 {% else %}<div class=card><span class=mu>No reseller has made a bot yet.</span></div>{% endfor %}
+
+{% if saved %}<div class=card><h3>Saved codes</h3><div class=mu>Every uploaded code is kept here, also after a bot is deleted.</div>
+{% for n in saved %}<div style="margin-top:6px"><a href="/admin/bots/code/saved/{{n}}">{{n}}</a></div>{% endfor %}</div>{% endif %}
 
 {% if orders %}<div class=card><h3>{{ic('history',20)}} Latest purchases</h3><div class=tw><table>
 <tr><th>When</th><th>Reseller</th><th>Plan</th><th>Paid</th><th>Status</th></tr>

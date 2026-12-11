@@ -80,6 +80,15 @@ def code_main():
     return _valid_code_dir(d) if d else None
 
 
+def own_code_dir(iid):
+    """code uploaded for ONE bot only (kept next to its database, never touches the database)"""
+    return inst_dir(iid) / "code"
+
+
+def code_main_for(iid):
+    return _valid_code_dir(own_code_dir(iid)) or code_main()
+
+
 def _lock(iid):
     with _locks_guard:
         return _locks.setdefault(iid, threading.RLock())
@@ -359,6 +368,17 @@ def _child_env(iid, saved):
     return env
 
 
+def _kill_orphans(d):
+    """an old copy of this bot that lost its .pid file would keep answering on Telegram with the OLD code"""
+    mark = ("DB_PATH=%s" % (d / "data.db")).encode()
+    for p in Path("/proc").glob("[0-9]*"):
+        try:
+            if int(p.name) != os.getpid() and mark in (p / "environ").read_bytes().split(b"\0"):
+                os.kill(int(p.name), signal.SIGKILL)
+        except (OSError, ValueError):
+            pass
+
+
 def spawn(iid, wait=25):
     """Start the bot process. Returns (ok, message)."""
     with _lock(iid):
@@ -373,11 +393,12 @@ def spawn(iid, wait=25):
         saved = _read_env(iid)
         if not saved.get("panel_user"):
             return False, "this bot has no saved settings"
-        if not code_main():
+        if not code_main_for(iid):
             return False, "bot code is missing - Admin > Bots > Bot code: upload the bot code zip"
         if not saved.get("port") or not _can_bind(saved["port"]):
             saved["port"] = _free_port()
             _write_env(iid, saved)
+        _kill_orphans(d)
         for f in (".pid",):
             try:
                 (d / f).unlink()
@@ -393,7 +414,7 @@ def spawn(iid, wait=25):
         try:
             log.write("\n===== start %s =====\n" % time.strftime("%Y-%m-%d %H:%M:%S"))
             log.flush()
-            proc = subprocess.Popen([sys.executable, "-u", str(code_main())], cwd=str(d), env=_child_env(iid, saved),
+            proc = subprocess.Popen([sys.executable, "-u", str(code_main_for(iid))], cwd=str(d), env=_child_env(iid, saved),
                                     stdout=log, stderr=subprocess.STDOUT, start_new_session=True)
         except Exception as e:
             log.close()
@@ -474,6 +495,8 @@ def set_desired(iid, value, note=""):
 def delete_bot(iid):
     with _lock(iid):
         stop(iid)
+        r = row_by_iid(iid)
+        archive_code(own_code_dir(iid), "%s_%s" % (r["bot_name"] if r else "bot", iid))
         H["q"]("DELETE FROM reseller_bots WHERE instance_id=?", (iid,), commit=True)
         H["q"]("UPDATE bot_orders SET instance_id='' WHERE instance_id=? AND status='used'", (iid,), commit=True)
         try:
@@ -968,7 +991,7 @@ def code_info():
     return info
 
 
-def install_code_zip(upload):
+def install_code_zip(upload, final=None, prev=None):
     """Takes the zip uploaded by the admin, checks it, and makes it the bot code. Returns (ok, message).
     The zip may hold the files directly OR inside one folder (for example the whole folder rgbot, or the whole website zip)."""
     data = upload.read()
@@ -1014,14 +1037,15 @@ def install_code_zip(upload):
         if bad:
             return False, "The code has a syntax error, nothing was changed: " + ", ".join(bad[:4])
         # install: old code is kept as bot_code_prev (one step back), new code goes live
-        final, prev = uploaded_dir(), base / "bot_code_prev"
+        final, prev = final or uploaded_dir(), prev or base / "bot_code_prev"
+        final.parent.mkdir(parents=True, exist_ok=True)
         if prev.exists():
             shutil.rmtree(prev, ignore_errors=True)
         if final.exists():
             final.rename(prev)
         shutil.copytree(found, final)
         n = len(list(final.glob("*.py")))
-        return True, "Bot code installed (%d python files, start file %s)." % (n, code_main().name if code_main() else "?")
+        return True, "Bot code installed (%d python files, start file %s)." % (n, _valid_code_dir(final).name)
     except zipfile.BadZipFile:
         return False, "The zip is damaged."
     except Exception as e:
@@ -1030,16 +1054,76 @@ def install_code_zip(upload):
         shutil.rmtree(tmp, ignore_errors=True)
 
 
-def code_zip_bytes():
-    d = code_dir()
-    if not d:
-        return b""
+def _zip_dir(d):
     buf = io.BytesIO()
     with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as zf:
-        for f in sorted(d.iterdir() if d != HERE else d.glob("*.py")):
-            if f.is_file() and not _CODE_SKIP.search(f.name) and (f.suffix in (".py", ".txt", ".json", ".html", ".js", ".css")):
-                zf.write(f, f.name)
+        for f in sorted(d.glob("*.py") if d == HERE else d.rglob("*")):
+            n = f.relative_to(d).as_posix()
+            if f.is_file() and not _CODE_SKIP.search(n) and not re.search(r"\.(db|sqlite3?|db-wal|db-shm|log)$", n):
+                zf.write(f, n)
     return buf.getvalue()
+
+
+def code_zip_bytes():
+    d = code_dir()
+    return _zip_dir(d) if d else b""
+
+
+def archive_dir():
+    return Path(H["data_dir"]).resolve() / "code_archive"
+
+
+def archive_code(d, label):
+    """a saved copy of the code. It stays even when the bot is deleted."""
+    try:
+        if d and _valid_code_dir(d):
+            archive_dir().mkdir(parents=True, exist_ok=True)
+            name = "%s__%s.zip" % (re.sub(r"[^A-Za-z0-9_-]+", "_", label)[:60], time.strftime("%Y%m%d_%H%M%S"))
+            (archive_dir() / name).write_bytes(_zip_dir(d))
+    except Exception as e:
+        print("[botmake] code archive: %s" % e, flush=True)
+
+
+def archive_list():
+    try:
+        return sorted((f.name for f in archive_dir().glob("*.zip")), key=lambda n: n[-19:], reverse=True)[:40]
+    except OSError:
+        return []
+
+
+def update_bot_code(iid, upload):
+    """new code for ONE bot: install, restart at once, go back to the old code if it cannot start"""
+    r = row_by_iid(iid)
+    final, prev = own_code_dir(iid), inst_dir(iid) / "code_prev"
+    had_own = final.exists()
+    ok, msg = install_code_zip(upload, final, prev)
+    if not ok:
+        return False, msg
+    label = "%s_%s" % (r["bot_name"], iid)
+    archive_code(final, label)
+    if is_expired(r):
+        return True, msg + " The plan has expired, so the new code starts after Renew."
+    try:                                            # safety copy of the database before the new code touches it
+        (inst_dir(iid) / "data.before_update.db").write_bytes(snapshot_db(iid))
+    except Exception:
+        pass
+    stop(iid)
+    _gave_up.discard(iid)
+    _restarts.pop(iid, None)
+    set_desired(iid, "running")
+    ok, why = spawn(iid, wait=25)
+    if ok:
+        time.sleep(4)                               # some errors show up a moment after the start
+        ok = is_alive(iid)
+        why = why if ok else _clean(_tail(inst_dir(iid) / "bot.log", 700), _read_env(iid).get("panel_pass"))
+    if ok:
+        return True, "New code is RUNNING now. The database is the same as before."
+    stop(iid)
+    shutil.rmtree(final, ignore_errors=True)
+    if had_own and prev.exists():
+        prev.rename(final)
+    spawn(iid, wait=25)
+    return False, "The new code did not start, so the old code was started again. Error: " + why[-500:]
 
 
 def restart_all_async():
@@ -1071,6 +1155,8 @@ def backup_all_zip():
                             panel_pass=env.get("panel_pass", ""), secret=env.get("secret", ""), plan_days=r["plan_days"],
                             expires_at=r["expires_at"], order_id=r["order_id"]))
             try:
+                if _valid_code_dir(own_code_dir(iid)):
+                    zf.writestr("%s/code.zip" % iid, _zip_dir(own_code_dir(iid)))
                 zf.writestr("%s/data.db" % iid, snapshot_db(iid))
             except Exception:
                 pass
@@ -1108,6 +1194,8 @@ def restore_all_zip(upload):
             if row_by_iid(iid):
                 skipped += 1
                 continue
+            if "%s/code.zip" % iid in zf.namelist():
+                install_code_zip(io.BytesIO(zf.read("%s/code.zip" % iid)), own_code_dir(iid), inst_dir(iid) / "code_prev")
             res = H["q"]("SELECT id, username FROM resellers WHERE username=?", (b.get("reseller_name"),), one=True)
             d = inst_dir(iid)
             d.mkdir(parents=True, exist_ok=True)
@@ -1145,6 +1233,8 @@ def export_for_backup():
                 item["db"] = base64.b64encode(zlib.compress(snapshot_db(iid), 6)).decode("ascii")
             except Exception:
                 pass
+            if _valid_code_dir(own_code_dir(iid)):
+                item["code"] = base64.b64encode(_zip_dir(own_code_dir(iid))).decode("ascii")
             out["bots"].append(item)
         out["plans"] = [dict(x) for x in H["q"]("SELECT * FROM bot_plans")]
         out["orders"] = [dict(x) for x in H["q"]("SELECT * FROM bot_orders")]
@@ -1198,6 +1288,8 @@ def import_from_backup(p):
             d.mkdir(parents=True, exist_ok=True)
             if item.get("db") and not (d / "data.db").exists():
                 (d / "data.db").write_bytes(zlib.decompress(base64.b64decode(item["db"])))
+            if item.get("code"):
+                install_code_zip(io.BytesIO(base64.b64decode(item["code"])), own_code_dir(iid), d / "code_prev")
             env["port"] = _free_port()
             _write_env(iid, env)
             row["reseller_id"] = res["id"] if res else None
@@ -1588,7 +1680,7 @@ def setup(app, **helpers):
                     flash("Site address saved. Press 'Restart all bots' so the bots learn it.", "ok")
             return redirect("/admin/bots")
         rs = rows()
-        return render_template("admin_bots.html", rows=rs, states={r["instance_id"]: state_of(r) for r in rs},
+        return render_template("admin_bots.html", saved=archive_list(), own={r["instance_id"] for r in rs if _valid_code_dir(own_code_dir(r["instance_id"]))}, rows=rs, states={r["instance_id"]: state_of(r) for r in rs},
                                envs={r["instance_id"]: _read_env(r["instance_id"]) for r in rs if int(r["ver"] or 1) >= 2},
                                maxb=get_max(), owner=_owner_id(), page="bots", plans=plans(False), code_ok=bool(code_main()), code=code_info(),
                                owner_chat=(H["owner_chat"]() if H.get("owner_chat") else ""),
@@ -1653,6 +1745,7 @@ def setup(app, **helpers):
             return redirect("/admin/bots")
         ok, msg = install_code_zip(f)
         if ok:
+            archive_code(uploaded_dir(), "ALL_BOTS")
             _gave_up.clear()
             if request.form.get("restart"):
                 n = restart_all_async()
@@ -1681,6 +1774,38 @@ def setup(app, **helpers):
             abort(404)
         return Response(raw, mimetype="application/zip",
                         headers={"Content-Disposition": 'attachment; filename="bot_code.zip"', "Cache-Control": "no-store"})
+
+    @app.route("/admin/bots/<iid>/code", methods=["POST"])
+    @admin_required
+    def admin_bot_code_upload(iid):
+        f = request.files.get("file")
+        if not row_by_iid(iid) or not re.fullmatch(r"[0-9a-f]{16}", iid):
+            abort(404)
+        if not f or not f.filename:
+            flash("Choose the code zip first.", "err")
+        else:
+            ok, msg = update_bot_code(iid, f)
+            flash(msg, "ok" if ok else "err")
+        return redirect("/admin/bots")
+
+    @app.route("/admin/bots/<iid>/code.download")
+    @admin_required
+    def admin_bot_code_download(iid):
+        if not row_by_iid(iid):
+            abort(404)
+        main = code_main_for(iid)
+        if not main:
+            abort(404)
+        return Response(_zip_dir(main.parent), mimetype="application/zip",
+                        headers={"Content-Disposition": 'attachment; filename="code_%s.zip"' % iid, "Cache-Control": "no-store"})
+
+    @app.route("/admin/bots/code/saved/<name>")
+    @admin_required
+    def admin_code_saved(name):
+        if name not in archive_list():
+            abort(404)
+        return Response((archive_dir() / name).read_bytes(), mimetype="application/zip",
+                        headers={"Content-Disposition": 'attachment; filename="%s"' % name, "Cache-Control": "no-store"})
 
     @app.route("/admin/bots/<iid>/enter")
     @admin_required
