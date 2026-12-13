@@ -120,7 +120,7 @@ your selling price is raised so it is never below <b>new provider price + the % 
 <label style="display:flex;gap:8px;align-items:center;margin:10px 0"><input type=checkbox name=on value=1 {{'checked' if cf.on}}> Auto price is ON</label>
 <p class=mu>Extra % for RESELLER price</p><input name=pr type=number step=any min=0 value="{{cf.pr|money}}" style="width:120px">
 <p class=mu style="margin-top:10px">Extra % for USER price</p><input name=pu type=number step=any min=0 value="{{cf.pu|money}}" style="width:120px">
-<p class=mu style="margin-top:10px">Check every (minutes, 5 - 1440)</p><input name=mins type=number min=5 max=1440 value="{{cf.mins}}" style="width:120px">
+<p class=mu style="margin-top:10px">Checked automatically every 6 minutes.</p>
 <br><button class=g style="margin-top:12px">{{ic('check')}} Save</button></form></div>
 <div class=card><h3>Check now</h3>
 {% if st %}<div class=mu>Last check: {{st.ts|dt}} &mdash; {{st.checked}} plan(s) checked, {{st.changed}} raised.</div>

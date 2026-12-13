@@ -494,7 +494,9 @@ def price_for(rid, plan):
         base = parent_price(rr["parent_id"], plan["id"], plan["price"])
         return (sub_apply(base, sub_rules(rid), plan["id"], plan["product_id"]), False)
     cp = q("SELECT price FROM custom_prices WHERE reseller_id=? AND plan_id=?", (rid, plan["id"]), one=True)
-    return (cp["price"], True) if cp else (plan["price"], False)
+    if cp:
+        return (cp["price"], True)
+    return (extras.pro_price(plan) if role_of(rid) == "pro" else plan["price"], False)
 
 
 _SET_CACHE = {}          # v18: settings are cached in memory (the big background picture was re-read from disk on EVERY page)
@@ -637,7 +639,7 @@ def load_catalog(refresh=False):
         usd = it.get("price_usd")
         if usd is None and rate:
             usd = float(it.get("price") or 0) / rate
-        cost = round(float(usd or 0) * USD_TO_INR, 2)
+        cost = round(float(usd or 0) * tahir_rate(), 2)
         gname = str(it.get("product_name") or "Product %s" % pid).strip()
         if gname not in groups:
             groups[gname] = dict(product_id=len(order) + 1, name=gname, plans=[])
@@ -666,6 +668,12 @@ def catalog_plans(cat):
 # ---- VIP SELLER HUB API (header X-API-Token, GET balance.php | products.php, POST generate_key.php)
 def vsh_base():
     return (get_setting("vsh_base") or DEFAULT_VSH_BASE).strip().rstrip("/")
+
+
+def tahir_rate():
+    """Rs per 1 USD for the Tahir API (set in Admin > Maintenance & Pro)."""
+    r = num(get_setting("tahir_rate", "%g" % USD_TO_INR), USD_TO_INR)
+    return r if r > 0 else USD_TO_INR
 
 
 def vsh_token():
@@ -1067,6 +1075,7 @@ def catalog(rid, with_unl=False):
     """v18: built with 4 queries in total (was 2-3 queries PER PLAN -> very slow with 100 products)."""
     out = []
     user = role_of(rid) == "user"
+    pro = role_of(rid) == "pro"
     en = {"tahir": api_enabled("tahir"), "vsh": api_enabled("vsh")}
     stock = {r[0]: r[1] for r in q("SELECT plan_id, COUNT(*) FROM stock WHERE used=0 GROUP BY plan_id")}
     me_ = q("SELECT parent_id FROM resellers WHERE id=?", (rid,), one=True)
@@ -1093,7 +1102,7 @@ def catalog(rid, with_unl=False):
             elif pl["id"] in custom:
                 price, cst = custom[pl["id"]], True
             else:
-                price, cst = pl["price"], False
+                price, cst = (extras.pro_price(pl) if pro else pl["price"]), False
             list_price = price
             if p["id"] in unl_set:
                 price = 0.0
@@ -1194,7 +1203,7 @@ def buy(rid, plan_id, via="panel"):
             margin = round(price - base, 2)
         else:
             cp = c.execute("SELECT price FROM custom_prices WHERE reseller_id=? AND plan_id=?", (rid, plan_id)).fetchone()
-            price = cp["price"] if cp else pl["price"]
+            price = cp["price"] if cp else (extras.pro_price(pl) if r["role"] == "pro" else pl["price"])
         unlimited = bool(unl_active(rid, pl["product_id"], c))
         if unlimited:                                         # UNLIMITED PASS: this product costs nothing while the pass is running
             price, margin = 0.0, 0.0
@@ -1258,10 +1267,12 @@ def buy(rid, plan_id, via="panel"):
         except Exception as e:
             c.execute("UPDATE resellers SET balance=balance+? WHERE id=?", (price, rid))
             c.close()
+            extras.check_later(provider_src if mode == "provider" else "")
             raise ValueError("Provider error, balance refunded: %s" % str(e)[:120])
         c.execute("INSERT INTO license_keys(reseller_id,product_name,plan_name,key,price,created,expires,via) "
                   "VALUES(?,?,?,?,?,?,?,?)", (rid, pl["pname"], pl["name"], key, price, now, exp, via))
         credit_margin(c, parent_id, rid, margin, "%s %s" % (pl["pname"], pl["name"]))
+        extras.check_later(provider_src if mode == "provider" else "")
     c.close()
     bal = q("SELECT balance FROM resellers WHERE id=?", (rid,), one=True)["balance"]
     try:
@@ -2444,6 +2455,8 @@ def do_login():
             session.clear()                               # password alone NEVER opens the admin panel (code from Telegram needed)
             session["adm_pre"] = dict(ts=int(time.time()))
             return out(redirect(admin_next_step(fresh=True, dev=dev)))
+        if extras.maint_on():                             # maintenance: only the admin may log in
+            return out(make_response(extras.maint_page()))
         for r in q("SELECT * FROM resellers WHERE lower(username)=lower(?) AND deleted=0", (u,)):
             if check_password_hash(r["pw"], raw) or (pw != raw and check_password_hash(r["pw"], pw)):
                 if not r["active"] or acct_blocked(r):
@@ -2725,7 +2738,7 @@ def sub_allowed(r):
     """Admin master switch ON, a full reseller (not a sub-reseller himself), and permitted:
     perm 1 = always, perm -1 = never, perm 0 = follow the default (all resellers / none)."""
     try:
-        if not sub_on() or (r["role"] or "reseller") == "user" or int(r["parent_id"] or 0) != 0:
+        if not sub_on() or (r["role"] or "reseller") in ("user", "pro") or int(r["parent_id"] or 0) != 0:
             return False
         perm = int(r["sub_perm"] or 0)
     except (KeyError, IndexError, TypeError, ValueError):
@@ -3825,7 +3838,7 @@ def admin_reseller(rid):
             return admin_account_action(rid, a)
         return redirect("/admin/reseller/%d" % rid)
     cat = catalog(rid)
-    pinfo = {x["id"]: dict(cost=float(x["cost"] or 0), norm=float(user_price_of(x) if r["role"] == "user" else x["price"] or 0))
+    pinfo = {x["id"]: dict(cost=float(x["cost"] or 0), norm=float(user_price_of(x) if r["role"] == "user" else (extras.pro_price(x) if r["role"] == "pro" else x["price"]) or 0))
              for x in q("SELECT * FROM plans")}
     return render_template("admin_reseller.html", r=r, cat=cat, pinfo=pinfo, seen=seen_unlinked(), page="resellers")
 
@@ -5298,7 +5311,7 @@ def ap_conf():
     return dict(on=get_setting("auto_price_on", "1") != "0",
                 pr=max(num(get_setting("auto_price_pct_reseller", "5"), 5.0), 0.0),
                 pu=max(num(get_setting("auto_price_pct_user", "5"), 5.0), 0.0),
-                mins=min(max(int(num(get_setting("auto_price_mins", "30"), 30)), 5), 1440))
+                mins=6)   # every 6 minutes, so the provider APIs do not block us
 
 
 def ap_conf_src(src):
@@ -5344,7 +5357,7 @@ def auto_price_run(force=False, only=None, cats=None):
             if only and src != only:
                 continue
             cf = ap_conf_src(src)
-            if (not cf["on"] and not force) or not api_enabled(src):
+            if not api_enabled(src):   # auto price OFF still keeps the cost fresh (Pro price follows it)
                 continue
             ran = True
             try:
@@ -5363,7 +5376,7 @@ def auto_price_run(force=False, only=None, cats=None):
                 old = float(pl["cost"] or 0)
                 if abs(new - old) < 0.005:
                     continue
-                if old <= 0 or new < old:                       # first time seen, or provider got cheaper:
+                if old <= 0 or new < old or not (cf["on"] or force):   # first time seen, or provider got cheaper:
                     q("UPDATE plans SET cost=? WHERE id=?", (new, pl["id"]), commit=True)   # remember cost only
                     continue
                 cur_rp = float(pl["price"] or 0)
@@ -5406,13 +5419,17 @@ def auto_price_run(force=False, only=None, cats=None):
 
 
 def auto_price_worker():
-    time.sleep(120)
+    time.sleep(20)
     while True:
         try:
             auto_price_run()
         except Exception as e:
             print("[auto-price] error:", e)
-        time.sleep(ap_conf()["mins"] * 60)
+        try:
+            extras.check_balances()
+        except Exception as e:
+            print("[low-balance] error:", e)
+        time.sleep(360)
 
 
 @app.route("/admin/auto-price", methods=["GET", "POST"])
@@ -6033,6 +6050,11 @@ botmake.setup(app, data_dir=DATA_DIR, q=q, db=db, get_setting=get_setting, set_s
               tz_offset=TZ_OFFSET, notify_admin=_bm_notify_owner)
 
 # ---- RESET RELAY (auto key reset through a Telegram account) -> resetrelay.py
+import extras  # noqa: E402
+extras.setup(app, q=q, get_setting=get_setting, set_setting=set_setting, admin_required=admin_required,
+             api_enabled=api_enabled, status={"tahir": prov_status, "vsh": vsh_status}, rates={"tahir": tahir_rate, "vsh": vsh_rate}, resync=lambda: auto_price_run(),
+             send=lambda text: bool(tg_admin()) and bot.send(tg_admin(), text, what="low API balance"))
+
 import resetrelay  # noqa: E402
 resetrelay.setup(app, q=q, get_setting=get_setting, set_setting=set_setting,
                  reseller_required=reseller_required, admin_required=admin_required, api_guard=api_guard,
@@ -6043,6 +6065,9 @@ import adminplus  # noqa: E402
 adminplus.setup(app, q=q, db=db, get_setting=get_setting, set_setting=set_setting, admin_required=admin_required,
                 user_price_of=user_price_of, price_for=price_for, esc=esc,
                 tg_send=lambda text: (bot.send(tg_admin(), text, what="price alert") if tg_admin() else None))
+
+TEMPLATES["abase.html"] = TEMPLATES["abase.html"].replace('<a href="/admin/vsh"',
+    '<a href="/admin/pro" class="{{\'on\' if page==\'pro\'}}">Maintenance &amp; Pro</a><a href="/admin/vsh"', 1)
 
 if __name__ == "__main__":
     app.run(host="0.0.0.0", port=int(os.environ.get("PORT", 5000)))
