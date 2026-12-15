@@ -35,6 +35,10 @@ TOOLS = [_tool("my_account", "His username, account type and balance."), _tool("
          _tool("report_to_admin", "Prepare a problem report for the admin; he must tap Send. Include order ID and what happened.", ["summary"])]
 
 
+PREPARE = None   # set by aimore.py
+TOOLS.append(_tool("prepare_purchase", "Show a Confirm button to buy ONE key. plan_id comes from price_list.", ["plan_id"]))
+
+
 def setup(app, *, q, get_setting, set_setting, user_required, admin_required, catalog, brand, notify, esc, contact, templates):
     hits, pending = {}, {}
     q("CREATE TABLE IF NOT EXISTS ai_reports(id INTEGER PRIMARY KEY, rid INTEGER, text TEXT, ts INTEGER)", commit=True)
@@ -86,7 +90,7 @@ def setup(app, *, q, get_setting, set_setting, user_required, admin_required, ca
             return {"purchases": [{"product": x["product_name"], "plan": x["plan_name"], "price": x["price"], "time": when(x["created"])}
                                   for x in q("SELECT * FROM license_keys WHERE reseller_id=? ORDER BY id DESC LIMIT 10", (rid,))]}
         if name == "price_list":
-            return {"products": [{"name": p["name"], "plans": [{k: pl[k] for k in ("name", "price")} for pl in p["plans"]]}
+            return {"products": [{"name": p["name"], "plans": [{k: pl[k] for k in ("id", "name", "price")} for pl in p["plans"]]}
                                  for p in catalog(rid) if p["plans"]][:60]}
         return {"error": "unknown tool"}
 
@@ -108,7 +112,9 @@ def setup(app, *, q, get_setting, set_setting, user_required, admin_required, ca
                 for h in (d.get("h") or [])[-8:] if isinstance(h, dict)]
         msgs.append({"role": "user", "parts": [{"text": str(d.get("q", ""))[:1500]}]})
         system = GUIDE % brand() + "\nADMIN NOTES:\n" + get_setting("ai_notes", "")
-        report = None
+        import aimore
+        system += aimore.GUIDE.format(base=request.host_url.rstrip("/"))
+        report = order = None
         try:
             model = None
             for _ in range(4):
@@ -117,7 +123,7 @@ def setup(app, *, q, get_setting, set_setting, user_required, admin_required, ca
                 c, model = gemini(body)
                 calls = [p["functionCall"] for p in c["parts"] if "functionCall" in p]
                 if not calls:
-                    return jsonify(ok=True, a=text_of(c) or "Could you say that again?", report=report)
+                    return jsonify(ok=True, a=text_of(c) or "Could you say that again?", report=report, buy=order)
                 out = []
                 for f in calls:
                     a = f.get("args") or {}
@@ -125,6 +131,9 @@ def setup(app, *, q, get_setting, set_setting, user_required, admin_required, ca
                         report = secrets.token_hex(8)
                         pending[report] = (r["id"], str(a.get("summary", ""))[:700], time.time())
                         res = {"status": "ready; ask him to tap 'Send to admin'. Show the summary: " + pending[report][1]}
+                    elif f["name"] == "prepare_purchase":
+                        card, res = PREPARE(a, r)
+                        order = card or order
                     else:
                         res = tool(f["name"], a, r)
                     part = {"name": f["name"], "response": res}

@@ -3161,7 +3161,7 @@ def wallet_qr(tid):
 @reseller_required
 def broadcast():
     rid = request.r["id"]
-    rows = q("SELECT b.*, EXISTS(SELECT 1 FROM broadcast_reads x WHERE x.broadcast_id=b.id AND x.reseller_id=?) rd "
+    rows = q("SELECT b.*, EXISTS(SELECT 1 FROM broadcast_reads x WHERE x.broadcast_id=b.id AND x.reseller_id=?) rd, EXISTS(SELECT 1 FROM broadcast_voice v WHERE v.broadcast_id=b.id) voice "
              "FROM broadcasts b WHERE (b.reseller_id IS NULL OR b.reseller_id=?) AND b.created>=? "
              "ORDER BY b.id DESC LIMIT 100", (rid, rid, request.r["created"]))
     html = render_template("broadcast.html", r=request.r, rows=rows, page="broadcast")
@@ -4148,7 +4148,7 @@ def admin_broadcast():
               (rid, f.get("title", "").strip(), f["body"].strip(), int(time.time())), commit=True)
             flash("Broadcast sent to %s" % ("all resellers" if rid is None else "1 reseller"), "ok")
         return redirect("/admin/broadcast")
-    rows = q("SELECT b.*, r.username FROM broadcasts b LEFT JOIN resellers r ON r.id=b.reseller_id ORDER BY b.id DESC LIMIT 50")
+    rows = q("SELECT b.*, r.username, EXISTS(SELECT 1 FROM broadcast_voice v WHERE v.broadcast_id=b.id) voice FROM broadcasts b LEFT JOIN resellers r ON r.id=b.reseller_id ORDER BY b.id DESC LIMIT 50")
     return render_template("admin_broadcast.html", rows=rows, rs=q("SELECT id, username FROM resellers ORDER BY username"),
                            page="broadcast")
 
@@ -6086,6 +6086,8 @@ TEMPLATES["abase.html"] = TEMPLATES["abase.html"].replace('<a href="/admin/vsh"'
 import adminai  # noqa: E402
 import aiextra  # noqa: E402
 aiextra.init(app, globals())
+import aimore  # noqa: E402
+aimore.init(app, globals())
 adminai.setup(app, q=q, db=db, get_setting=get_setting, set_setting=set_setting, admin_required=admin_required, esc=esc, brand=brand_name,
               num=num, plan_label=plan_label, next_prod_pos=next_prod_pos, auto_user_price=auto_user_price, user_price_of=user_price_of,
               price_for=price_for, new_api_key=new_api_key, notify_topup=notify_topup, money_txt=money_txt, hash_pw=generate_password_hash,
