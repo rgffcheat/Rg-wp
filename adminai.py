@@ -925,7 +925,7 @@ def setup(app, *, q, db, get_setting, set_setting, admin_required, esc, brand, n
         if not d or not on():
             return jsonify(ok=False, a="Admin AI is OFF or the Gemini key is missing. Open [/admin/ai]."), 400
         if limited():
-            return jsonify(ok=False, a="⏳ কিছুক্ষণ পরে আবার বলুন। (Too many requests, wait a few minutes.)")
+            return jsonify(ok=False, a="Too many requests. Please wait a few minutes.")
         msgs = [{"role": "model" if h.get("r") == "ai" else "user", "parts": [{"text": str(h.get("t", ""))[:1500]}]}
                 for h in (d.get("h") or [])[-10:] if isinstance(h, dict)]
         msgs.append({"role": "user", "parts": [{"text": str(d.get("q", ""))[:2000]}]})
@@ -937,7 +937,7 @@ def setup(app, *, q, db, get_setting, set_setting, admin_required, esc, brand, n
                             "tools": [{"function_declarations": TOOLS}], "generationConfig": {"maxOutputTokens": 3000}})
                 calls = [p["functionCall"] for p in c["parts"] if "functionCall" in p]
                 if not calls:
-                    return jsonify(ok=True, a=text_of(c) or "আবার বলবেন?", actions=cards)
+                    return jsonify(ok=True, a=text_of(c) or "Could you say that again?", actions=cards)
                 out = []
                 for f in calls:
                     name, args = f.get("name"), (f.get("args") or {})
@@ -962,10 +962,10 @@ def setup(app, *, q, db, get_setting, set_setting, admin_required, esc, brand, n
                         part["id"] = f["id"]
                     out.append({"functionResponse": part})
                 msgs += [c, {"role": "user", "parts": out}]
-            return jsonify(ok=True, a="একটু ছোট করে বলুন।", actions=cards)
+            return jsonify(ok=True, a="Please ask in a shorter way.", actions=cards)
         except Exception as e:
             print("[admin-ai] %s: %s" % (type(e).__name__, str(e)[:200]))
-            return jsonify(ok=False, a="⚠️ AI এখন ব্যস্ত। একটু পরে আবার চেষ্টা করুন।", actions=cards)
+            return jsonify(ok=False, a="The AI is busy. Please try again shortly.", actions=cards)
 
     @app.route("/admin/ai/do", methods=["POST"])
     @api
@@ -1022,8 +1022,8 @@ def setup(app, *, q, db, get_setting, set_setting, admin_required, esc, brand, n
             c = gemini({"contents": [{"role": "user", "parts": [{"inline_data": {"mime_type": "audio/wav", "data": base64.b64encode(f.read(3 * 1024 * 1024)).decode()}}, {"text": prompt}]}]})
             t = text_of(c)
         except Exception:
-            return jsonify(ok=False, t="ভয়েস বোঝা গেল না, আবার চেষ্টা করুন।")
-        return jsonify(ok=t not in ("", "?"), t=t if t not in ("", "?") else "কিছু শোনা যায়নি, একটু কাছে থেকে বলুন।")
+            return jsonify(ok=False, t="I could not understand the audio. Please try again.")
+        return jsonify(ok=t not in ("", "?"), t=t if t not in ("", "?") else "I did not hear anything. Please speak closer.")
 
     @app.route("/admin/ai/widget.js")
     @admin_required

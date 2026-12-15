@@ -16,31 +16,34 @@ var st=document.createElement('style');st.textContent=
 '.aiB{display:flex;gap:8px;align-items:flex-end;padding:12px}.aiB textarea{flex:1;min-width:0;margin:0;resize:none;height:44px;max-height:110px;border-radius:22px;padding:11px 15px;background:#ffffff12;border:1px solid #ffffff22;color:#fff;font:inherit}'+
 '.aiB button.ic{width:44px;height:44px;font-size:18px}#aiMic.rec{background:#e11d48;animation:aiG 1s infinite}#aiGo{background:linear-gradient(135deg,#06b6d4,#6366f1)!important}'+
 '@media(max-width:520px){#aiP{right:0;bottom:0;width:100vw;height:100dvh;border-radius:0}}';
-document.head.appendChild(st);
+st.textContent+=":host{all:initial}*{box-sizing:border-box}button,textarea{-webkit-tap-highlight-color:transparent}\n#aiP{background:linear-gradient(180deg,#14141f,#0b0b12)!important;font-family:Inter,system-ui,sans-serif!important;border:1px solid #ffffff14!important}\n#aiF{background:linear-gradient(135deg,#7c5cff,#22d3ee)!important;display:grid;place-items:center}#aiF small{color:#fff}\n.aiH{gap:8px!important;background:#ffffff05}.aiH b{letter-spacing:.2px}.aiH small{color:#4ade80!important;font-size:12px}\n.aiO{animation:none!important;background:linear-gradient(135deg,#7c5cff,#22d3ee)!important;box-shadow:0 0 22px #7c5cff66;border-radius:14px!important}\n#aiP .aiH button,#aiP .aiB button.ic{width:40px!important;height:40px!important;min-height:0!important;padding:0!important;border-radius:50%!important;border:0;display:grid;place-items:center;flex:none;background:#ffffff0f;color:#e5e7f5}\n#aiP .aiB{margin:10px 12px 14px;padding:6px!important;gap:6px;align-items:center!important;background:#ffffff0d;border:1px solid #ffffff1c;border-radius:30px}\n#aiP .aiB textarea{height:40px;min-height:0;max-height:110px;background:transparent!important;border:0!important;outline:0;color:#f4f4fb!important;padding:9px 6px!important;margin:0;font:15px/22px system-ui,sans-serif}\n#aiP .aiB textarea::placeholder{color:#8b8ea8}\n#aiP #aiGo{background:linear-gradient(135deg,#7c5cff,#22d3ee)!important;color:#fff}#aiP #aiMic.rec{background:#e11d48!important}\n.aiMsg{font-size:14.5px}.aiMsg.u{background:linear-gradient(135deg,#7c5cff,#22d3ee)!important}";
+function svg(n){var p={spark:'<path d="M12 2l2.2 6.6L21 11l-6.8 2.4L12 20l-2.2-6.6L3 11l6.8-2.4z"/><path d="M19 16l.8 2.2L22 19l-2.2.8L19 22l-.8-2.2L16 19l2.2-.8z"/>',head:'<path d="M4 15v-3a8 8 0 0116 0v3"/><rect x="3" y="14" width="4" height="7" rx="2"/><rect x="17" y="14" width="4" height="7" rx="2"/>',trash:'<path d="M4 7h16M9 7V4h6v3M6 7l1 14h10l1-14"/>',x:'<path d="M6 6l12 12M18 6L6 18"/>',mic:'<rect x="9" y="3" width="6" height="12" rx="3"/><path d="M5 11a7 7 0 0014 0M12 18v3"/>',send:'<path d="M12 20V5M5 12l7-7 7 7"/>',stop:'<rect x="6" y="6" width="12" height="12" rx="2"/>',vol:'<path d="M4 9v6h4l5 4V5L8 9zM17 9a5 5 0 010 6"/>',mute:'<path d="M4 9v6h4l5 4V5L8 9zM17 9l5 6M22 9l-5 6"/>'}[n];return '<svg viewBox="0 0 24 24" width="21" height="21" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">'+p+'</svg>'}
+st.textContent+='.aiH span{min-width:0}.aiH b{white-space:nowrap;overflow:hidden;text-overflow:ellipsis;font-size:14px!important}#aiP .aiH button{width:36px!important;height:36px!important}.aiH{padding:12px 10px!important}.aiO{display:grid;place-items:center;color:#fff;width:36px!important;height:36px!important}.hero{margin:auto auto 8px;width:84px;height:84px;flex:none;border-radius:28px;display:grid;place-items:center;color:#fff;background:linear-gradient(135deg,#7c5cff,#22d3ee);box-shadow:0 14px 45px #7c5cff77;animation:hf 3s ease-in-out infinite}.hero svg{width:44px;height:44px}@keyframes hf{50%{transform:translateY(-8px)}}.hero~.aiMsg{align-self:center!important;text-align:center;background:none!important;border:0!important;font-size:18px!important;font-weight:600;margin-bottom:auto}';
+var host=document.createElement('div');document.body.appendChild(host);var root=host.attachShadow({mode:'open'});root.appendChild(st);
+
 function el(t,c,x){var e=document.createElement(t);if(c)e.className=c;if(x!=null)e.textContent=x;return e}
-function btn(c,x,f,label){var b=el('button',c,x);b.type='button';b.onclick=f;if(label)b.setAttribute('aria-label',label);return b}
-var fab=btn('','✦',open,'AI Support');fab.id='aiF';var P=el('div');P.id='aiP';
-var H=el('div','aiH'),title=el('span');title.appendChild(el('b','',C.brand+' AI'));title.appendChild(el('small','','● Online · বাংলা · हिन्दी · English'));
-var sound=false,sb=btn('','🔇',function(){sound=!sound;sb.textContent=sound?'🔊':'🔇';if(!sound&&window.speechSynthesis)speechSynthesis.cancel()},'Read aloud');
-var live=false,lb=btn('','🎧',function(){setLive(!live)},'Live voice chat');
-H.appendChild(el('div','aiO'));H.appendChild(title);H.appendChild(lb);H.appendChild(sb);H.appendChild(btn('','🗑',function(){hist=[];save();draw()},'Clear chat'));H.appendChild(btn('','✕',close,'Close'));
-var M=el('div','aiM'),V=el('div','aiV'),cv=el('canvas'),tm=el('span');V.appendChild(btn('chip','✕',function(){stop(true)},'Cancel'));V.appendChild(cv);V.appendChild(tm);
-var B=el('div','aiB'),mic=btn('ic','🎤',toggle,'Voice'),ta=el('textarea');mic.id='aiMic';ta.placeholder='লিখুন বা 🎤 চেপে বলুন...';var go=btn('ic','➤',function(){if(on){stop(false,true);return}send(ta.value)},'Send');go.id='aiGo';
-B.appendChild(mic);B.appendChild(ta);B.appendChild(go);[H,M,V,B].forEach(function(x){P.appendChild(x)});document.body.appendChild(fab);document.body.appendChild(P);
+function btn(c,x,f,label){var b=el('button',c,x);if(x&&x.charAt(0)==='#')b.innerHTML=svg(x.slice(1));b.type='button';b.onclick=f;if(label)b.setAttribute('aria-label',label);return b}
+var fab=btn('','#spark',open,'AI Support');fab.id='aiF';var P=el('div');P.id='aiP';
+var H=el('div','aiH'),title=el('span');title.appendChild(el('b','','AI Assistant'));title.appendChild(el('small','','Online'));
+var sound=false,sb=btn('','#mute',function(){sound=!sound;sb.innerHTML=svg(sound?'vol':'mute');if(!sound&&window.speechSynthesis)speechSynthesis.cancel()},'Read aloud');
+var live=false,lb=btn('','#head',function(){setLive(!live)},'Live voice chat');
+H.appendChild((function(o){o.innerHTML=svg('spark');return o})(el('div','aiO')));H.appendChild(title);H.appendChild(lb);H.appendChild(sb);H.appendChild(btn('','#trash',function(){hist=[];save();draw()},'Clear chat'));H.appendChild(btn('','#x',close,'Close'));
+var M=el('div','aiM'),V=el('div','aiV'),cv=el('canvas'),tm=el('span');V.appendChild(btn('chip','#x',function(){stop(true)},'Cancel'));V.appendChild(cv);V.appendChild(tm);
+var B=el('div','aiB'),mic=btn('ic','#mic',toggle,'Voice'),ta=el('textarea');mic.id='aiMic';ta.placeholder='Ask anything…';var go=btn('ic','#send',function(){if(on){stop(false,true);return}send(ta.value)},'Send');go.id='aiGo';
+B.appendChild(mic);B.appendChild(ta);B.appendChild(go);[H,M,V,B].forEach(function(x){P.appendChild(x)});root.appendChild(fab);root.appendChild(P);
 function save(){try{sessionStorage.setItem(KEY,JSON.stringify(hist.slice(-20)))}catch(e){}}
 function bubble(who,text){var b=el('div','aiMsg '+who),links=[];
 String(text).split(/(\*\*[^*]+\*\*|\[\/[a-z\-]+\])/).forEach(function(p){if(/^\*\*/.test(p))b.appendChild(el('b','',p.slice(2,-2)));else if(/^\[\//.test(p))links.push(p.slice(1,-1));else b.appendChild(document.createTextNode(p))});
 links.filter(function(x,i){return links.indexOf(x)==i}).forEach(function(u){var a=el('a','chip',u.slice(1).replace('-',' ')+' →');a.href=u;b.appendChild(a)});M.appendChild(b);M.scrollTop=M.scrollHeight;return b}
-function draw(){M.textContent='';var w=bubble('ai','👋 হ্যালো '+C.name+'! আমি আপনার AI সাপোর্ট। কী সমস্যা হচ্ছে বলুন।');
-if(!hist.length)['💳 টাকা দিয়েছি, ব্যালেন্স আসেনি','🔑 কী কিনবো কীভাবে?','💰 আমার ব্যালেন্স কত?','🆘 অ্যাডমিনকে জানাতে চাই'].forEach(function(t){w.appendChild(btn('chip',t,function(){send(t)}))});
-if(C.contact){var a=el('a','chip','✈️ Telegram admin');a.href=C.contact;a.target='_blank';a.rel='noopener';w.appendChild(a)}
+function draw(){M.textContent='';if(!hist.length){var h=el('div','hero');h.innerHTML=svg('spark');M.appendChild(h)}
+var w=bubble('ai','Hello '+C.name+'! How can I help you today?');
 hist.forEach(function(h){bubble(h.r,h.t)})}
 function open(){P.classList.add('on');fab.style.display='none';draw()}
 function close(){live=false;lb.style.background='';said++;stop(true);P.classList.remove('on');fab.style.display='';if(window.speechSynthesis)speechSynthesis.cancel()}
 function post(u,body,json){var o={method:'POST',headers:{'X-AI':'1'},body:body,credentials:'same-origin'};if(json)o.headers['Content-Type']='application/json';return fetch(u,o).then(function(r){return r.json()})}
 function listen(){if(live&&!on&&!busy&&!(window.speechSynthesis&&speechSynthesis.speaking))toggle()}
-function setLive(v){live=v;lb.style.background=v?'#e11d48':'';if(v){sound=true;sb.textContent='🔊';if(window.speechSynthesis){speechSynthesis.cancel();speechSynthesis.speak(new SpeechSynthesisUtterance(' '))}
-bubble('ai','🎧 লাইভ ভয়েস চালু। বলুন, আমি শুনছি। বন্ধ করতে আবার 🎧 চাপুন।');setTimeout(listen,500)}else{stop(true);if(window.speechSynthesis)speechSynthesis.cancel()}}
+function setLive(v){live=v;lb.style.background=v?'#e11d48':'';if(v){sound=true;sb.innerHTML=svg('vol');if(window.speechSynthesis){speechSynthesis.cancel();speechSynthesis.speak(new SpeechSynthesisUtterance(' '))}
+bubble('ai','Live voice is on. Speak now. Tap the headphones again to stop.');setTimeout(listen,500)}else{stop(true);if(window.speechSynthesis)speechSynthesis.cancel()}}
 /* reads in short sentences (long ones get cut off on Android), then listens again in live mode */
 var said=0;
 function speak(t){var id=++said;if(!sound||!window.speechSynthesis){setTimeout(listen,800);return}speechSynthesis.cancel();
@@ -48,30 +51,30 @@ var lang=/[\u0980-\u09FF]/.test(t)?'bn-IN':/[\u0900-\u097F]/.test(t)?'hi-IN':'en
 (function next(){if(id!==said||!live&&!sound)return;var x=q.shift();if(!x){setTimeout(listen,300);return}var u=new SpeechSynthesisUtterance(x);u.lang=lang;u.onend=next;u.onerror=next;speechSynthesis.speak(u)})()}
 function send(t){t=String(t).trim();if(!t||busy)return;busy=true;ta.value='';var prev=hist.slice(-8);bubble('u',t);var w=bubble('ai','● ● ●');
 post('/ai/ask',JSON.stringify({q:t,h:prev}),1).then(function(j){w.remove();var a=bubble('ai',j.a);if(j.ok){hist.push({r:'u',t:t},{r:'ai',t:j.a});save();speak(j.a)}else if(live)setTimeout(listen,2000);
-if(j.report)a.appendChild(btn('chip','📨 Send to admin',function(){this.remove();post('/ai/report',JSON.stringify({id:j.report}),1).then(function(k){bubble('ai',k.a)}).catch(function(){bubble('ai','Network error.')})}))})
-.catch(function(){w.remove();bubble('ai','⚠️ Network error. আবার চেষ্টা করুন।');ta.value=t;live=false;lb.style.background=''}).then(function(){busy=false})}
+if(j.report)a.appendChild(btn('chip','Send to admin',function(){this.remove();post('/ai/report',JSON.stringify({id:j.report}),1).then(function(k){bubble('ai',k.a)}).catch(function(){bubble('ai','Network error.')})}))})
+.catch(function(){w.remove();bubble('ai','Network error. Please try again.');ta.value=t;live=false;lb.style.background=''}).then(function(){busy=false})}
 /* voice: record, show a live waveform, stop on silence, Gemini detects the language; text lands in the box */
 var on=false,rec,actx,parts=[],cancel=false,auto=false,t0=0,heard=0,last=0;
-function toggle(){if(on){stop();return}if(!window.isSecureContext||!(navigator.mediaDevices&&window.MediaRecorder)){bubble('ai','🎤 ভয়েসের জন্য Chrome বা Safari-তে https:// দিয়ে সাইট খুলুন।');return}
+function toggle(){if(on){stop();return}if(!window.isSecureContext||!(navigator.mediaDevices&&window.MediaRecorder)){bubble('ai','For voice, open the site over https:// in Chrome or Safari.');return}
 if(window.speechSynthesis)speechSynthesis.cancel();on=true;cancel=false;auto=false;
 navigator.mediaDevices.getUserMedia({audio:{echoCancellation:true,noiseSuppression:true,autoGainControl:true}}).then(function(s){
 if(!on){s.getTracks().forEach(function(x){x.stop()});return}
 parts=[];rec=new MediaRecorder(s);rec.ondataavailable=function(e){if(e.data.size)parts.push(e.data)};
 rec.onstop=function(){s.getTracks().forEach(function(x){x.stop()});actx.close();if(!cancel&&parts.length)upload(new Blob(parts,{type:rec.mimeType}))};rec.start();
-V.classList.add('on');mic.classList.add('rec');mic.textContent='⏹';t0=Date.now();heard=last=0;
+V.classList.add('on');mic.classList.add('rec');mic.innerHTML=svg('stop');t0=Date.now();heard=last=0;
 var AC=window.AudioContext||window.webkitAudioContext;actx=new AC();actx.resume();var an=actx.createAnalyser();an.fftSize=256;actx.createMediaStreamSource(s).connect(an);var d=new Uint8Array(an.fftSize),lv=[],g=cv.getContext('2d');
 (function f(){if(!on)return;an.getByteTimeDomainData(d);var mx=0,i;for(i=0;i<d.length;i++)mx=Math.max(mx,Math.abs(d[i]-128)/128);var now=Date.now();if(mx>0.06){heard=1;last=now}
 lv.push(mx);if(lv.length>48)lv.shift();cv.width=cv.clientWidth;cv.height=44;g.fillStyle='#a5b4fc';for(i=0;i<lv.length;i++){var h=Math.max(3,Math.min(44,lv[i]*130));g.fillRect(i*cv.width/48,22-h/2,cv.width/48-2,h)}
-tm.textContent=heard?Math.floor((now-t0)/1000)+'s':'বলুন...';if(live&&!heard&&now-t0>20000){setLive(false);return}
+tm.textContent=heard?Math.floor((now-t0)/1000)+'s':'Listening…';if(live&&!heard&&now-t0>20000){setLive(false);return}
 if((heard&&now-last>(live?2000:2500))||now-t0>60000){stop(false,live);return}requestAnimationFrame(f)})()
-}).catch(function(e){on=false;live=false;lb.style.background='';bubble('ai','🎤 মাইক চালু হলো না। ব্রাউজারে Microphone Allow করুন। ('+e.name+')')})}
-function stop(c,andSend){if(!on)return;on=false;cancel=!!c;auto=!!andSend;V.classList.remove('on');mic.classList.remove('rec');mic.textContent='🎤';if(rec&&rec.state!='inactive')rec.stop()}
+}).catch(function(e){on=false;live=false;lb.style.background='';bubble('ai','Microphone did not start. Please allow it in your browser. ('+e.name+')')})}
+function stop(c,andSend){if(!on)return;on=false;cancel=!!c;auto=!!andSend;V.classList.remove('on');mic.classList.remove('rec');mic.innerHTML=svg('mic');if(rec&&rec.state!='inactive')rec.stop()}
 function wav(b){var n=b.length,o=new DataView(new ArrayBuffer(44+n*2)),i;function S(p,s){for(var k=0;k<s.length;k++)o.setUint8(p+k,s.charCodeAt(k))}
 S(0,'RIFF');o.setUint32(4,36+n*2,true);S(8,'WAVEfmt ');o.setUint32(16,16,true);o.setUint16(20,1,true);o.setUint16(22,1,true);o.setUint32(24,16000,true);o.setUint32(28,32000,true);o.setUint16(32,2,true);o.setUint16(34,16,true);S(36,'data');o.setUint32(40,n*2,true);
 for(i=0;i<n;i++){var v=Math.max(-1,Math.min(1,b[i]));o.setInt16(44+i*2,v<0?v*32768:v*32767,true)}return new Blob([o],{type:'audio/wav'})}
-function upload(blob){ta.placeholder='⏳ লেখা হচ্ছে...';var AC=window.AudioContext||window.webkitAudioContext,x=new AC();
+function upload(blob){ta.placeholder='Transcribing…';var AC=window.AudioContext||window.webkitAudioContext,x=new AC();
 blob.arrayBuffer().then(function(a){return x.decodeAudioData(a)}).then(function(d){x.close();var oc=new (window.OfflineAudioContext||window.webkitOfflineAudioContext)(1,Math.ceil(d.duration*16000),16000),s=oc.createBufferSource();s.buffer=d;s.connect(oc.destination);s.start();return oc.startRendering()})
 .then(function(r){var b=r.getChannelData(0),m=0,i;for(i=0;i<b.length;i++)m=Math.max(m,Math.abs(b[i]));if(m>0.005){var k=Math.min(20,.95/m);for(i=0;i<b.length;i++)b[i]*=k}var f=new FormData();f.append('audio',wav(b),'v.wav');return post('/ai/voice',f)})
-.then(function(j){if(!j.ok){bubble('ai','🎤 '+j.t);setTimeout(listen,1500);return}ta.value=(ta.value+' '+j.t).trim();if(auto||live)send(ta.value)})
-.catch(function(){bubble('ai','🎤 ভয়েস পাঠানো গেল না।');setTimeout(listen,2000)}).then(function(){ta.placeholder='লিখুন বা 🎤 চেপে বলুন...'})}
+.then(function(j){if(!j.ok){bubble('ai',''+j.t);setTimeout(listen,1500);return}ta.value=(ta.value+' '+j.t).trim();if(auto||live)send(ta.value)})
+.catch(function(){bubble('ai','Voice could not be sent.');setTimeout(listen,2000)}).then(function(){ta.placeholder='Ask anything…'})}
 })();

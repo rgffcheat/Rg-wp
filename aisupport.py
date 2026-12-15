@@ -103,7 +103,7 @@ def setup(app, *, q, get_setting, set_setting, user_required, admin_required, ca
         if d is None or not on():
             return jsonify(ok=False, a="AI support is not available right now."), 400
         if limited(r["id"]):
-            return jsonify(ok=False, a="⏳ অনেক প্রশ্ন হয়ে গেছে। কয়েক মিনিট পরে আবার চেষ্টা করুন। (Please wait a few minutes.)")
+            return jsonify(ok=False, a="Please wait a few minutes and try again.")
         msgs = [{"role": "model" if h.get("r") == "ai" else "user", "parts": [{"text": str(h.get("t", ""))[:1500]}]}
                 for h in (d.get("h") or [])[-8:] if isinstance(h, dict)]
         msgs.append({"role": "user", "parts": [{"text": str(d.get("q", ""))[:1500]}]})
@@ -117,7 +117,7 @@ def setup(app, *, q, get_setting, set_setting, user_required, admin_required, ca
                 c, model = gemini(body)
                 calls = [p["functionCall"] for p in c["parts"] if "functionCall" in p]
                 if not calls:
-                    return jsonify(ok=True, a=text_of(c) or "আবার বলবেন?", report=report)
+                    return jsonify(ok=True, a=text_of(c) or "Could you say that again?", report=report)
                 out = []
                 for f in calls:
                     a = f.get("args") or {}
@@ -135,7 +135,7 @@ def setup(app, *, q, get_setting, set_setting, user_required, admin_required, ca
             return jsonify(ok=False, a="Please ask in a shorter way.")
         except Exception as e:
             print("[ai] %s: %s" % (type(e).__name__, str(e)[:200]))
-            return jsonify(ok=False, a="⚠️ AI এখন ব্যস্ত। একটু পরে আবার চেষ্টা করুন।")
+            return jsonify(ok=False, a="The AI is busy. Please try again shortly.")
 
     @app.route("/ai/voice", methods=["POST"])
     @user_required
@@ -151,8 +151,8 @@ def setup(app, *, q, get_setting, set_setting, user_required, admin_required, ca
             c, _ = gemini({"contents": [{"role": "user", "parts": [{"inline_data": {"mime_type": "audio/wav", "data": base64.b64encode(f.read(3 * 1024 * 1024)).decode()}}, {"text": prompt}]}]})
             t = text_of(c)
         except Exception:
-            return jsonify(ok=False, t="ভয়েস বোঝা গেল না, আবার চেষ্টা করুন।")
-        return jsonify(ok=t not in ("", "?"), t=t if t not in ("", "?") else "কিছু শোনা যায়নি, একটু কাছে থেকে বলুন।")
+            return jsonify(ok=False, t="I could not understand the audio. Please try again.")
+        return jsonify(ok=t not in ("", "?"), t=t if t not in ("", "?") else "I did not hear anything. Please speak closer.")
 
     @app.route("/ai/report", methods=["POST"])
     @user_required
@@ -170,7 +170,7 @@ def setup(app, *, q, get_setting, set_setting, user_required, admin_required, ca
                 esc(r["username"]), r["id"], esc(r["role"] or "reseller"), r["balance"], esc(p[1])))
         except Exception as e:
             print("[ai] notify: %s" % type(e).__name__)
-        return jsonify(ok=True, a="✅ অ্যাডমিনের কাছে রিপোর্ট জমা হয়েছে। (Report saved for the admin.)")
+        return jsonify(ok=True, a="Your report has been saved for the admin.")
 
     @app.route("/ai/widget.js")
     @user_required
