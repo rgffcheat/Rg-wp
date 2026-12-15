@@ -1,3 +1,8 @@
+---- AI PART 4 + 5 (FINAL) ----
+Part 4: customer AI has LIVE voice (headphone button): speak, it answers aloud, then listens again.
+Part 5: Admin AI can approve an unpaid payment (by order id) and send a backup to Telegram.
+Files changed: aiwidget.js, adminai.py, app.py.
+
 ---- PART 1b (v20.1): PER-PRODUCT % ON EACH RESELLER / USER PROFILE ----
 Admin > Resellers (or Users) > open an account: the old "Custom Prices" table is replaced by one box per PRODUCT.
 In each box: type a % and press Raise / Lower = every plan of that product changes for THIS account only (calculated from the price he pays now). Reset = back to normal prices.
@@ -453,3 +458,15 @@ v18.11 - SUB-RESELLERS
 
 v18.12 - ADMIN > "Sub-Resellers" page (new menu item): system ON/OFF, creation fee (any amount, 0 = free), max subs per reseller,
   default who-can-create (everyone / nobody), per-reseller Allow / Block and own fee, list of all sub-resellers with Ban/Unban.
+
+---- AI PART 2 (ADMIN AI) ----
+New files: adminai.py, adminaiwidget.js (app.py has 1 new block at the bottom). Same Gemini key as Admin > AI Support.
+A gold chat button appears on every admin page. Talk or type; the AI prepares cards, YOU tap Confirm. Risky cards need a second tap.
+Voice: 🎤 one message, 🎧 live voice (it listens, answers aloud, listens again). Voice "confirm"/"cancel" works for normal cards only.
+Admin > Admin AI: on/off, model, audit log of every action. Customers' AI still cannot change anything.
+Stock keys are NOT added through chat (a typo would sell a wrong key): use Admin > Manual Keys.
+
+---- AI PART 3 (ADMIN AI: announcements, reports, maintenance, undo, key in panel) ----
+Admin AI can now: send announcements (all / one account), delete them, answer customer reports (customer sees the reply in his announcements),
+switch maintenance mode, rename the website, save shop rules for the customer AI, and UNDO the last change (balance, ban/role, prices, special prices, product edit, maintenance).
+Admin > Admin AI: paste the Gemini key there + "Test key" button (free key: aistudio.google.com/apikey). A server variable GEMINI_API_KEY, if set, wins.

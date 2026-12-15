@@ -646,7 +646,7 @@ def load_catalog(refresh=False):
             order.append(gname)
         raw_duration = str(it.get("duration") or it.get("validity") or it.get("name") or "").strip()
         days, hours, display_name = duration_parts(raw_duration, it)
-        groups[gname]["plans"].append(dict(plan_id=pid, name=display_name, days=days, hours=hours, price=cost, available=True))
+        groups[gname]["plans"].append(dict(plan_id=pid, name=display_name, days=days, hours=hours, price=cost, available=str(it.get("stock", it.get("available", it.get("in_stock", 1)))).lower() not in ("0", "false", "no", "out", "unavailable")))
     obj = dict(ts=int(time.time()), products=[groups[n] for n in order])
     set_setting("tahir_catalog", json.dumps(obj))
     api_mark_seen("tahir", obj)
@@ -1095,6 +1095,7 @@ def catalog(rid, with_unl=False):
             src = (pl["prov_src"] or "").lower()
             if pl["mode"] == "provider" and (src not in ("tahir", "vsh") or not en.get(src, True)) and not stock.get(pl["id"], 0):
                 continue
+            gone = pl["mode"] == "provider" and not stock.get(pl["id"], 0) and aiextra.out_of_stock(src, pl["prov_pid"])
             if user:
                 price, cst = (custom[pl["id"]], True) if pl["id"] in custom else (user_price_of(pl), False)
             elif par:
@@ -1108,7 +1109,7 @@ def catalog(rid, with_unl=False):
                 price = 0.0
             plans.append(dict(id=pl["id"], name=pl["name"], days=pl["days"], hours=pl["hours"] or 0, price=price, custom=cst,
                               list_price=list_price, unl=(p["id"] in unl_set),
-                              mode=pl["mode"] or "random", stock=stock.get(pl["id"], 0),
+                              mode="stock" if gone else (pl["mode"] or "random"), stock=stock.get(pl["id"], 0),
                               provider=""))  # provider name is hidden from customers
         icon = ("/picon/%d?v=%d" % (p["id"], p["icon_ver"] or 0)) if p["icon"] else ("/emoji/" + p["emoji_id"] if p["emoji_id"] else "")
         out.append(dict(id=p["id"], name=p["name"], plans=plans, icon=icon))
@@ -1223,6 +1224,8 @@ def buy(rid, plan_id, via="panel"):
             if not api_enabled(provider_src):
                 raise ValueError("%s API is currently OFF. Please choose another provider plan." %
                                  ("VIP Seller Hub" if provider_src == "vsh" else "Tahir"))
+        if mode == "provider" and not stock_row and aiextra.out_of_stock(provider_src, pl["prov_pid"]):
+            raise ValueError("Out of stock")
         if stock_row is not None:
             key = stock_row["key"]
             c.execute("UPDATE stock SET used=1, used_by=?, used_at=? WHERE id=?", (r["username"], now, stock_row["id"]))
@@ -1263,11 +1266,13 @@ def buy(rid, plan_id, via="panel"):
                 key = fetch_external(pl)
         except ProvUnknown as e:      # request may have gone through -> do NOT refund automatically
             c.close()
+            aiextra.delivery_failed(r["username"], pl["pname"], pl["name"], price, e, False)
             raise ValueError("%s. Your balance was NOT refunded automatically because the key may still be created - please contact admin." % e)
         except Exception as e:
             c.execute("UPDATE resellers SET balance=balance+? WHERE id=?", (price, rid))
             c.close()
             extras.check_later(provider_src if mode == "provider" else "")
+            aiextra.delivery_failed(r["username"], pl["pname"], pl["name"], price, e, True)
             raise ValueError("Provider error, balance refunded: %s" % str(e)[:120])
         c.execute("INSERT INTO license_keys(reseller_id,product_name,plan_name,key,price,created,expires,via) "
                   "VALUES(?,?,?,?,?,?,?,?)", (rid, pl["pname"], pl["name"], key, price, now, exp, via))
@@ -6068,6 +6073,25 @@ adminplus.setup(app, q=q, db=db, get_setting=get_setting, set_setting=set_settin
 
 TEMPLATES["abase.html"] = TEMPLATES["abase.html"].replace('<a href="/admin/vsh"',
     '<a href="/admin/pro" class="{{\'on\' if page==\'pro\'}}">Maintenance &amp; Pro</a><a href="/admin/vsh"', 1)
+
+# ---- Premium AI Support for users and resellers -> aisupport.py + aiwidget.js
+import aisupport  # noqa: E402
+aisupport.setup(app, q=q, get_setting=get_setting, set_setting=set_setting, user_required=reseller_required, admin_required=admin_required,
+                catalog=catalog, brand=brand_name, esc=esc, contact=support_link, templates=TEMPLATES,
+                notify=lambda text: bool(tg_admin()) and bot.send(tg_admin(), text, what="AI support report"))
+TEMPLATES["abase.html"] = TEMPLATES["abase.html"].replace('<a href="/admin/vsh"',
+    '<a href="/admin/ai" class="{{\'on\' if page==\'ai\'}}">AI Support</a><a href="/admin/vsh"', 1)
+
+# ---- PART 2: Premium ADMIN AI (talk to the AI, it does the admin work after your Confirm tap) -> adminai.py + adminaiwidget.js
+import adminai  # noqa: E402
+import aiextra  # noqa: E402
+aiextra.init(app, globals())
+adminai.setup(app, q=q, db=db, get_setting=get_setting, set_setting=set_setting, admin_required=admin_required, esc=esc, brand=brand_name,
+              num=num, plan_label=plan_label, next_prod_pos=next_prod_pos, auto_user_price=auto_user_price, user_price_of=user_price_of,
+              price_for=price_for, new_api_key=new_api_key, notify_topup=notify_topup, money_txt=money_txt, hash_pw=generate_password_hash,
+              admin_name=ADMIN_USER, adminplus=adminplus, credit_topup=credit_topup, run_backup=run_auto_backup, clean_name=clean_site_name, tz_offset=TZ_OFFSET)
+TEMPLATES["abase.html"] = TEMPLATES["abase.html"].replace('<a href="/admin/vsh"',
+    '<a href="/admin/ai-log" class="{{\'on\' if page==\'ailog\'}}">Admin AI</a><a href="/admin/vsh"', 1)
 
 if __name__ == "__main__":
     app.run(host="0.0.0.0", port=int(os.environ.get("PORT", 5000)))
