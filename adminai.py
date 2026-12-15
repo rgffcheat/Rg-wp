@@ -45,6 +45,9 @@ ADMIN NOTES FROM THE OWNER:
 %(notes)s"""
 
 
+SET_UNDO = None
+
+
 class Err(Exception):
     """A readable problem; goes back to the AI (and so to the owner) instead of crashing."""
 
@@ -345,6 +348,9 @@ def setup(app, *, q, db, get_setting, set_setting, admin_required, esc, brand, n
     # ---- undo: executors call set_undo(...) with what they need to go back; undo_last uses it
     def set_undo(d):
         UNDO["v"] = d
+
+    global SET_UNDO
+    SET_UNDO = set_undo          # aiextra.py (rebuild_products) records its undo through this
 
     def snap_custom(rid, plan_ids):
         """custom prices of ONE account (rid) or of ALL accounts (rid=None) for these plans"""
@@ -812,6 +818,9 @@ def setup(app, *, q, db, get_setting, set_setting, admin_required, esc, brand, n
             restore_custom(u["rid"], u["ids"], u["rows"])
         elif k == "maint":
             set_setting("maint_on", u["was"])
+        elif k == "rebuild":
+            import aiextra
+            aiextra.undo_rebuild(u["snap"])
         q("UPDATE admai_log SET undone=1 WHERE id=?", (x["id"],), commit=True)
         try:
             adminplus.loss_check()

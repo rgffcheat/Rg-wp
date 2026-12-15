@@ -5,6 +5,7 @@ from flask import (Flask, request, session, redirect, render_template, flash,
                    jsonify, send_from_directory, abort, Response, make_response, send_file, after_this_request)
 from werkzeug.middleware.proxy_fix import ProxyFix
 import tgbot
+import idkeep
 from jinja2 import DictLoader
 from werkzeug.security import generate_password_hash, check_password_hash
 from werkzeug.utils import secure_filename
@@ -263,6 +264,8 @@ def db():
 def q(sql, args=(), one=False, commit=False):
     c = db()
     try:
+        if commit:
+            sql, args = idkeep.before(c, sql, args)      # same name -> same product / plan id as before (idkeep.py)
         cur = c.execute(sql, args)
         if commit:
             c.commit()
@@ -381,6 +384,13 @@ def init_db():
 
 
 init_db()
+try:                                          # stable product / plan ids: remember what exists now
+    _c = db()
+    idkeep.snapshot(_c)
+    _c.commit()
+    _c.close()
+except Exception as _e:
+    print("[idkeep] %s" % _e)
 
 
 # ---------------------------------------------------------------- helpers
@@ -4739,7 +4749,7 @@ def admin_branding():
 # ---------------------------------------------------------------- admin: backup / restore
 RESTORE_KEEP = ("tg_token", "tg_admin", "adm_linked", "tg_link_required")
 BACKUP_TABLES = ["products", "plans", "resellers", "custom_prices", "license_keys", "stock", "settings",
-                 "topups", "broadcasts", "broadcast_reads", "devices", "sub_markup", "sub_hidden", "sub_log"]      # music has its OWN backup (below)
+                 "topups", "broadcasts", "broadcast_reads", "devices", "sub_markup", "sub_hidden", "sub_log", "id_memory"]      # music has its OWN backup (below)
 
 
 @app.route("/admin/backup")
@@ -4922,6 +4932,11 @@ def admin_backup_restore():
         c.execute("DELETE FROM tg_link")
         c.execute("COMMIT")
         _SET_CACHE.clear()
+        try:
+            idkeep.ensure(c)
+            idkeep.snapshot(c)                              # old backups have no id memory: remember the restored ids
+        except Exception:
+            pass
         try:
             bot.refresh_map()                                   # premium emoji choices come back to life at once
         except Exception:

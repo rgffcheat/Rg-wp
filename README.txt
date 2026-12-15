@@ -1,3 +1,22 @@
+---- ADMIN AI: DELETE ALL PRODUCTS + ADD THE SAME ONES AGAIN (rebuild_products) ----
+Tell the Admin AI e.g. "delete all products and add them again exactly as they were, Tahir 30% reseller / 40% user, VIP 20%".
+It shows ONE card (Confirm / Cancel). On Confirm the products + plans are deleted and put back in ONE step with the SAME ids, names, line order, hidden/visible and icons; only products that existed come back, nothing new from the API.
+Provider cost is refreshed from the Tahir / VIP API (asked BEFORE anything is deleted; if the API does not answer nothing changes). Prices = cost + the percent you said (per API if you give different ones). No percent said = prices stay as they are. Plans the API no longer has are kept as they were.
+Stock keys, special prices and key history are never touched. "Undo" (last change) brings the old products back (last 3 copies are kept).
+Files changed: aiextra.py, adminai.py.
+
+---- STABLE PRODUCT ID / PLAN ID (delete + import again = SAME ids) ----
+The panel now remembers  product name -> product id  and  (product, plan name, days) -> plan id.
+Delete a product (or all products) and add / import it again with the same name (upper/lower case and extra spaces do not matter): it gets its OLD Product ID and OLD Plan IDs back, so reseller bots / API connections keep working.
+A new name always gets a brand-new id that was never used before. Works for manual add, provider import and the AI. The memory is part of the backup file.
+Note: deleting a product still removes its custom (special) prices and unused stock keys; only the ids come back.
+Files changed: idkeep.py (NEW), app.py. Table id_memory is created automatically.
+
+---- AI: PRODUCT ID / PLAN ID LIST + "AI Support" LABEL ----
+Customer AI (user + reseller): ask "give me all product ids and plan ids" (or one product / some names) -> the AI calls the new id_list tool and the chat shows a copy-ready table taken straight from the database (same ids as /api/v1/products). Buttons: Copy all, Copy JSON, Copy plan IDs; tap any number to copy it.
+The floating AI button now has the small text "AI Support" under it.
+Files changed: aisupport.py, aiwidget.js.
+
 ---- AI PART 4 + 5 (FINAL) ----
 Part 4: customer AI has LIVE voice (headphone button): speak, it answers aloud, then listens again.
 Part 5: Admin AI can approve an unpaid payment (by order id) and send a backup to Telegram.
