@@ -703,7 +703,7 @@ def vsh_markups():
 
 
 def api_enabled(source):
-    key = "api_%s_enabled" % (source if source in ("vsh", "lic") else "tahir")
+    key = "api_%s_enabled" % (source if source in ("vsh", "lic", "elite") else "tahir")
     return get_setting(key, "1") != "0"
 
 
@@ -1056,6 +1056,136 @@ def lic_generate_key(plan_id, idem=""):
     return key
 
 
+# ---- ELITE API (EliteHaxX reseller API: header X-API-Key = ehx_..., GET /me | /products, POST /accounts with Idempotency-Key)
+def elite_base():
+    b = (get_setting("elite_base") or "").strip().rstrip("/")
+    if b and not re.search(r"/api/v1$", b):
+        b += "/api/v1"
+    return b
+
+
+def elite_token():
+    return (get_setting("elite_token") or "").strip()
+
+
+def elite_call(method, path, data=None, idem=None, _retried=False):
+    """Call the EliteHaxX API. A purchase may be retried ONCE with the same Idempotency-Key (it can never charge twice)."""
+    base, tok = elite_base(), elite_token()
+    if not base:
+        raise ValueError("Server link not set (Admin > Elite API)")
+    if not tok:
+        raise ValueError("API token not set (Admin > Elite API)")
+    headers = {"Accept": "application/json", "Content-Type": "application/json", "X-API-Key": tok}
+    if idem:
+        headers["Idempotency-Key"] = idem
+    try:
+        r = requests.request(method.upper(), base + path, headers=headers,
+                             json=data if data else None, timeout=30 if method.upper() == "GET" else 60)
+    except requests.ConnectTimeout:
+        raise ValueError("Elite API not reachable (timeout) - check the server link")
+    except requests.ConnectionError:
+        raise ValueError("Elite API not reachable - check the server link")
+    except requests.Timeout:
+        if idem and not _retried:
+            return elite_call(method, path, data, idem, _retried=True)
+        if method.upper() == "GET":
+            raise ValueError("The Elite API took too long to answer")
+        raise ProvUnknown("The Elite API took too long to answer")
+    try:
+        j = r.json()
+    except ValueError:
+        j = {}
+    if not isinstance(j, dict):
+        j = {}
+    if r.status_code < 200 or r.status_code >= 300:
+        msg = str(j.get("message") or j.get("error") or "")[:150]
+        if r.status_code == 401:
+            msg = msg or "API key is wrong, expired or revoked"
+        elif r.status_code == 403:
+            msg = msg or "API key has no permission (needs profile.read, catalog.read, accounts.write)"
+        elif r.status_code == 422:
+            msg = msg or "Invalid details or balance too low"
+        if r.status_code >= 500 and idem and not _retried:
+            time.sleep(2)
+            return elite_call(method, path, data, idem, _retried=True)
+        raise ValueError("Elite API %s: %s" % (r.status_code, msg or "request failed"))
+    if not j:
+        raise ValueError("Elite API HTTP %s (not JSON) - check the server link" % r.status_code)
+    return j
+
+
+def elite_status():
+    """Connect test = GET /me -> balance in Coins (balance_minor / 100). Remembered in settings."""
+    raw = None
+    try:
+        raw = elite_call("GET", "/me")
+        u = raw.get("user") if isinstance(raw.get("user"), dict) else raw
+        bm = _first_num(u, ("balance_minor",))
+        bal = bm / 100.0 if bm is not None else _first_num(u, ("balance", "coins"))
+        st = dict(ok=True, balance=bal if bal is not None else 0.0, has_bal=bal is not None, msg="Connect successful",
+                  cur="Coins", username=str(u.get("username") or u.get("name") or u.get("email") or ""))
+    except Exception as e:
+        st = dict(ok=False, msg=str(e)[:150])
+    st["ts"] = int(time.time())
+    st["raw"] = json.dumps(raw, ensure_ascii=False)[:1500] if raw is not None else ""
+    set_setting("elite_status", json.dumps(st))
+    return st
+
+
+def elite_load_catalog(refresh=False):
+    """GET /products -> cached {products:[{product_id, name, plans:[{plan_id, name, price, available}]}]}."""
+    if not refresh:
+        try:
+            cached = json.loads(get_setting("elite_catalog"))
+            if isinstance(cached, dict) and cached.get("products"):
+                return cached
+        except (ValueError, TypeError):
+            pass
+    raw = elite_call("GET", "/products")
+    groups = []
+    for n, p in enumerate(raw.get("data") or raw.get("products") or [], 1):
+        if not isinstance(p, dict) or p.get("id") in (None, ""):
+            continue
+        plans = []
+        for v in p.get("plans") or []:
+            if not isinstance(v, dict) or v.get("id") in (None, ""):
+                continue
+            pm = _first_num(v, ("price_minor", "cost_minor"))
+            price = pm / 100.0 if pm is not None else (_first_num(v, ("price", "cost", "coins")) or 0.0)
+            act = v.get("active", True)
+            plans.append(dict(plan_id=str(v["id"]), name=str(v.get("name") or v["id"]), price=round(price, 2),
+                              available=bool(act) and str(act).lower() not in ("0", "false", "no")))
+        groups.append(dict(product_id=str(p["id"]), name=str(p.get("name") or "Product %s" % n).strip(), plans=plans))
+    obj = dict(ts=int(time.time()), products=groups, product_count=len(groups),
+               variant_count=sum(len(x["plans"]) for x in groups),
+               raw_preview=(json.dumps(raw, ensure_ascii=False)[:3500] if not groups else ""))
+    set_setting("elite_catalog", json.dumps(obj))
+    return obj
+
+
+def elite_product_of(plan_id):
+    """The product that owns this plan (the API needs both ids, you only type the plan id)."""
+    for refresh in (False, True):
+        cat = elite_load_catalog(refresh=refresh)
+        for p in cat.get("products", []):
+            if any(str(x["plan_id"]) == str(plan_id) for x in p.get("plans") or []):
+                return p["product_id"]
+    raise ValueError("Elite plan ID not found in the Elite API product list - check the Plan ID")
+
+
+def elite_generate_key(plan_id, idem):
+    """Buy ONE key (POST /accounts). Same Idempotency-Key on the retry, so it can never charge twice."""
+    pid = elite_product_of(plan_id)
+    r = elite_call("POST", "/accounts", {"product_id": pid, "plan_id": str(plan_id), "count": 1}, idem=idem)
+    accs = r.get("accounts") or r.get("data") or []
+    key = accs[0].get("key") if accs and isinstance(accs[0], dict) else None
+    if not (isinstance(key, str) and key.strip()):
+        key = _extract_vsh_key(r)
+    if not key:
+        raise ValueError("Elite API did not return a key. Raw response: %s" % json.dumps(r, ensure_ascii=False)[:180])
+    return key.strip()
+
+
 # ---- v18.8: NEW hacks on top. The first time a product / plan is seen from an API is remembered.
 NEW_SECS = 3 * 86400          # a product / plan is shown as NEW for 3 days after it first appears
 
@@ -1243,7 +1373,7 @@ def catalog(rid, with_unl=False):
     out = []
     user = role_of(rid) == "user"
     pro = role_of(rid) == "pro"
-    en = {"tahir": api_enabled("tahir"), "vsh": api_enabled("vsh"), "lic": api_enabled("lic")}
+    en = {"tahir": api_enabled("tahir"), "vsh": api_enabled("vsh"), "lic": api_enabled("lic"), "elite": api_enabled("elite")}
     stock = {r[0]: r[1] for r in q("SELECT plan_id, COUNT(*) FROM stock WHERE used=0 GROUP BY plan_id")}
     me_ = q("SELECT parent_id FROM resellers WHERE id=?", (rid,), one=True)
     par = int(me_["parent_id"] or 0) if (me_ and not user) else 0          # sub-reseller: price = parent's price + his markup
@@ -1260,7 +1390,7 @@ def catalog(rid, with_unl=False):
         plans = []
         for pl in by_prod.get(p["id"], []):
             src = (pl["prov_src"] or "").lower()
-            if pl["mode"] == "provider" and (src not in ("tahir", "vsh", "lic") or not en.get(src, True)) and not stock.get(pl["id"], 0):
+            if pl["mode"] == "provider" and (src not in ("tahir", "vsh", "lic", "elite") or not en.get(src, True)) and not stock.get(pl["id"], 0):
                 continue
             gone = pl["mode"] == "provider" and not stock.get(pl["id"], 0) and aiextra.out_of_stock(src, pl["prov_pid"])
             if user:
@@ -1386,11 +1516,11 @@ def buy(rid, plan_id, via="panel"):
         if mode in ("provider", "api"):
             stock_row = c.execute("SELECT * FROM stock WHERE plan_id=? AND used=0 ORDER BY id LIMIT 1", (plan_id,)).fetchone()
         if mode == "provider" and not stock_row:
-            if not pl["prov_pid"] or provider_src not in ("tahir", "vsh", "lic"):
+            if not pl["prov_pid"] or provider_src not in ("tahir", "vsh", "lic", "elite"):
                 raise ValueError("This plan is not linked to a supported API. Re-import it from the provider.")
             if not api_enabled(provider_src):
                 raise ValueError("%s API is currently OFF. Please choose another provider plan." %
-                                 {"vsh": "VIP Seller Hub", "lic": "License"}.get(provider_src, "Tahir"))
+                                 {"vsh": "VIP Seller Hub", "lic": "License", "elite": "Elite"}.get(provider_src, "Tahir"))
         if mode == "provider" and not stock_row and aiextra.out_of_stock(provider_src, pl["prov_pid"]):
             raise ValueError("Out of stock")
         if stock_row is not None:
@@ -1429,6 +1559,8 @@ def buy(rid, plan_id, via="panel"):
                     key = vsh_generate_key(pl["prov_pid"], idem, pl["prov_meta"] or "")
                 elif provider_src == "lic":
                     key = lic_generate_key(pl["prov_pid"], idem)
+                elif provider_src == "elite":
+                    key = elite_generate_key(pl["prov_pid"], idem)
                 else:
                     key = prov_generate(pl["prov_pid"], idem)
             else:
@@ -1880,13 +2012,24 @@ EMOJI_ROLES = [("\u2705", "Done / Product"), ("\u274C", "Reject / Error"), ("\U0
 _CLAIMS = []
 
 
+def admin_pw_ok(pw):
+    """Admin password check: the password saved from Admin > Admin Login (hashed), else the one in the code."""
+    h = get_setting("admin_pw_hash")
+    if h:
+        try:
+            return check_password_hash(h, pw)
+        except Exception:
+            return False
+    return same(pw, ADMIN_PASS)
+
+
 def claim_admin(chat_id, secret):
     """Bot command '/admin <admin password>' makes that Telegram chat the admin (device requests go there)."""
     now = time.time()
     _CLAIMS[:] = [t for t in _CLAIMS if now - t < 600]
     if len(_CLAIMS) >= 5 or get_setting("adm_linked") == "1":      # after the first verified login the chat ID can only be changed inside the panel (with a code)
         return False
-    if same(secret.strip(), ADMIN_PASS):
+    if admin_pw_ok(secret.strip()):
         set_setting("tg_admin", str(chat_id))
         return True
     _CLAIMS.append(now)
@@ -2317,6 +2460,13 @@ def send_otp(r, force=False):
                 "\U0001F6AB If this was NOT you, do not share the code - change the admin password."
                 % (esc(brand_name()), esc(ua_label(request.headers.get("User-Agent", ""))), esc(request.remote_addr),
                    fmt(now), code))
+    elif r["id"] == -2:                                  # confirm a change of the admin USERNAME / PASSWORD
+        text = ("<blockquote>\U0001F510 <b>CONFIRM ADMIN LOGIN CHANGE</b></blockquote>\n\n"
+                "Someone asked to change the admin <b>username and password</b> of <b>%s</b>.\n"
+                "\U0001F310 IP: <code>%s</code>\n\U0001F552 %s\n\n"
+                "<blockquote><code>%s</code></blockquote>\n\n\u23F1 Expires in <b>5 minutes</b>.\n"
+                "\U0001F6AB If this was NOT you, do not share the code."
+                % (esc(brand_name()), esc(request.remote_addr), fmt(now), code))
     elif r["id"] == -1:                                  # confirm a NEW admin chat id
         text = ("<blockquote>\U0001F510 <b>CONFIRM ADMIN CHAT</b></blockquote>\n\n"
                 "This chat will become the <b>admin chat</b> of <b>%s</b> (login codes + alerts come here).\n\n"
@@ -2625,7 +2775,7 @@ def do_login():
         if rl_blocked("ip:" + ip):
             flash("Too many attempts. Please wait 10 minutes.", "err")
             return out(make_response(render_template("login.html", title="Login", action=request.path, signup=(request.path == "/login" and signup_on()), u=request.args.get("u", ""))))
-        if same(u.upper(), ADMIN_USER.upper()) and same(pw, ADMIN_PASS):
+        if same(u.upper(), ADMIN_USER.upper()) and admin_pw_ok(pw):
             session.clear()                               # password alone NEVER opens the admin panel (code from Telegram needed)
             session["adm_pre"] = dict(ts=int(time.time()))
             return out(redirect(admin_next_step(fresh=True, dev=dev)))
@@ -3578,8 +3728,18 @@ def admin_products():
             plid = int(request.form["plan_id"])
             old = q("SELECT days,hours,name,prov_pid,prov_src FROM plans WHERE id=?", (plid,), one=True)
             mode = request.form.get("mode", "stock")
-            if old and mode == "provider" and (not old["prov_pid"] or old["prov_src"] not in ("tahir", "vsh", "lic")):
-                flash("This plan is not linked to Tahir, VIP Seller Hub or License API. Import it from the correct API first.", "err")
+            epid = ""
+            if mode == "elite":                      # key source "Elite API": the Elite Plan ID is typed by hand
+                epid = re.sub(r"\s+", "", request.form.get("elite_pid", ""))
+                if re.fullmatch(r"[A-Za-z0-9_\-]{4,80}", epid):
+                    mode = "provider"
+                else:
+                    flash("Type the Elite Plan ID of this plan (letters, numbers and dashes only).", "err")
+                    mode = None
+            if mode is None:
+                pass
+            elif old and mode == "provider" and not epid and (not old["prov_pid"] or old["prov_src"] not in ("tahir", "vsh", "lic", "elite")):
+                flash("This plan is not linked to Tahir, VIP Seller Hub, License API or Elite API. Import it from the correct API first.", "err")
             elif old:
                 same = old["days"] == days and (old["hours"] or 0) == hours
                 name = old["name"] if same else plan_label(days, hours)
@@ -3587,6 +3747,8 @@ def admin_products():
                 uprice = num(request.form.get("user_price")) or auto_user_price(price)
                 q("UPDATE plans SET name=?, days=?, hours=?, price=?, user_price=?, mode=? WHERE id=?",
                   (name, days, hours, price, uprice, mode, plid), commit=True)
+                if epid:
+                    q("UPDATE plans SET prov_src='elite', prov_pid=?, prov_meta='' WHERE id=?", (epid, plid), commit=True)
         elif a == "bulk_plans":                 # v18.8: every changed plan saved with ONE button
             try:
                 rows_ = json.loads(request.form.get("data") or "[]")
@@ -3603,9 +3765,16 @@ def admin_products():
                     if not old:
                         continue
                     mode = it.get("mode") or old["mode"] or "stock"
+                    epid = ""
+                    if mode == "elite":
+                        epid = re.sub(r"\s+", "", str(it.get("elite_pid") or ""))
+                        if not re.fullmatch(r"[A-Za-z0-9_\-]{4,80}", epid):
+                            n_bad += 1
+                            continue
+                        mode = "provider"
                     if mode not in ("stock", "api", "random", "provider"):
                         mode = old["mode"] or "stock"
-                    if mode == "provider" and (not old["prov_pid"] or old["prov_src"] not in ("tahir", "vsh", "lic")):
+                    if mode == "provider" and not epid and (not old["prov_pid"] or old["prov_src"] not in ("tahir", "vsh", "lic", "elite")):
                         n_bad += 1
                         continue
                     same = old["days"] == days and (old["hours"] or 0) == hours
@@ -3614,6 +3783,8 @@ def admin_products():
                     uprice = num(it.get("user_price")) or auto_user_price(price)
                     q("UPDATE plans SET name=?, days=?, hours=?, price=?, user_price=?, mode=? WHERE id=?",
                       (name, days, hours, price, uprice, mode, plid), commit=True)
+                    if epid:
+                        q("UPDATE plans SET prov_src='elite', prov_pid=?, prov_meta='' WHERE id=?", (epid, plid), commit=True)
                     n_ok += 1
                 except (TypeError, ValueError, AttributeError):
                     n_bad += 1
@@ -4944,6 +5115,135 @@ def admin_lic_products():
     return render_template("admin_lic_products.html", groups=groups, cat=cat, mr=mr0, mu=mu0, page="lic",
                            ap=ap_conf_src("lic"), ap_st=ap_st, n_new=sum(1 for g in groups if g["new"]),
                            ids_text=", ".join(map(str, lic_ids())))
+
+
+# ---------------------------------------------------------------- admin: ELITE API (EliteHaxX: token -> connect, balance, plan ids)
+@app.route("/admin/elite", methods=["GET", "POST"])
+@admin_required
+def admin_elite():
+    if request.method == "POST":
+        act = request.form.get("action")
+        if act == "toggle":
+            set_setting("api_elite_enabled", "0" if api_enabled("elite") else "1")
+            flash("Elite API is now %s." % ("ON" if api_enabled("elite") else "OFF"), "ok")
+            return redirect("/admin/elite")
+        if act == "refresh":
+            try:
+                elite_load_catalog(refresh=True)
+                flash("Plan list refreshed.", "ok")
+            except Exception as e:
+                flash("Could not load products: %s" % e, "err")
+            return redirect("/admin/elite")
+        if act == "save":
+            base = re.sub(r"/+$", "", request.form.get("base", "").strip())
+            if base and not re.match(r"^https?://[^\s]+$", base):
+                flash("Server link must start with https://", "err")
+                return redirect("/admin/elite")
+            if base and base != (get_setting("elite_base") or "").strip():
+                set_setting("elite_base", base)
+                set_setting("elite_catalog", "")
+            tok = request.form.get("token", "").strip()
+            if tok and tok != elite_token():
+                set_setting("elite_token", tok)
+                set_setting("elite_catalog", "")
+        st = elite_status()
+        if st["ok"]:
+            flash("Connect successful - balance %s Coins" % ("%g" % st["balance"]), "ok")
+            try:
+                elite_load_catalog(refresh=True)
+            except Exception as e:
+                flash("Connected, but products could not be loaded: %s" % e, "err")
+        else:
+            flash("Not connected: %s" % st["msg"], "err")
+        return redirect("/admin/elite")
+    try:
+        st = json.loads(get_setting("elite_status"))
+    except ValueError:
+        st = None
+    cat = None
+    if st and st.get("ok"):
+        try:
+            cat = elite_load_catalog()
+        except Exception:
+            cat = None
+    mine = {}
+    for r_ in q("SELECT pl.id, pl.name, p.name AS pname, pl.prov_pid FROM plans pl JOIN products p ON p.id=pl.product_id WHERE pl.prov_src='elite' AND pl.mode='provider'"):
+        mine.setdefault(str(r_["prov_pid"]), []).append("%s - %s" % (r_["pname"], r_["name"]))
+    tok = elite_token()
+    return render_template("admin_elite.html", tail=tok[-4:] if tok else "", st=st, base=(get_setting("elite_base") or ""),
+                           enabled=api_enabled("elite"), cat=cat, mine=mine, page="elite")
+
+
+# ---------------------------------------------------------------- admin: change admin USERNAME + PASSWORD (code goes to the admin Telegram bot)
+@app.route("/admin/security", methods=["GET", "POST"])
+@admin_required
+def admin_security():
+    global ADMIN_USER
+    try:
+        pend = json.loads(get_setting("adm_cred_pending") or "null")
+    except ValueError:
+        pend = None
+    if not isinstance(pend, dict):
+        pend = None
+    elif time.time() - pend.get("ts", 0) > 600:
+        set_setting("adm_cred_pending", "")               # expired: the typed password is wiped
+        pend = None
+    elif pend.get("sid") != session.get("adm_cred_sid"):
+        pend = None
+    if request.method == "POST":
+        f = request.form
+        a = f.get("action")
+        if a == "start":
+            u, p, cf = f.get("username", "").strip(), f.get("password", "").strip(), f.get("confirm", "").strip()
+            if not tg_admin() or not tg_token():
+                flash("The admin Telegram bot / chat is not set up yet (Admin > Telegram). The code is sent there.", "err")
+            elif not re.fullmatch(r"[A-Za-z0-9_.\-]{3,32}", u):
+                flash("Username: 3-32 characters, only letters, numbers, _ . -", "err")
+            elif len(p) < 6 or len(p) > 64:
+                flash("Password must be 6 to 64 characters.", "err")
+            elif p != cf:
+                flash("The two passwords do not match.", "err")
+            elif not same(u.upper(), ADMIN_USER.upper()) and q("SELECT 1 FROM resellers WHERE lower(username)=lower(?)", (u,), one=True):
+                flash("This username is already used by a reseller / user. Choose another.", "err")
+            elif rl_blocked("otp-send:-2", 5, 600):
+                flash("Too many codes requested. Wait a few minutes.", "err")
+            else:
+                rl_hit("otp-send:-2")
+                sid = secrets.token_hex(8)
+                session["adm_cred_sid"] = sid
+                set_setting("adm_cred_pending", json.dumps(dict(u=u, p=p, ts=int(time.time()), sid=sid)))
+                send_otp(admin_pseudo(-2), force=True)
+                flash("A 6-digit code is being sent to your admin Telegram bot. Type it below to finish.", "ok")
+        elif a == "confirm":
+            if not pend:
+                flash("Request expired. Start again.", "err")
+            elif rl_blocked("otp:-2", 6, 600):
+                flash("Too many wrong codes. Wait 10 minutes.", "err")
+            else:
+                ok, msg = check_otp(-2, f.get("code", ""))
+                if ok:
+                    set_setting("admin_user", pend["u"])
+                    set_setting("admin_pw_hash", generate_password_hash(pend["p"]))
+                    ADMIN_USER = pend["u"]
+                    set_setting("adm_cred_pending", "")
+                    session.pop("adm_cred_sid", None)
+                    try:
+                        bot.send(tg_admin(), "<blockquote>\U0001F510 <b>ADMIN LOGIN CHANGED</b></blockquote>\n\n"
+                                 "Username: <code>%s</code>\nPassword: <code>%s</code>\n\n"
+                                 "Use these to log in to the admin panel from now on." % (esc(pend["u"]), esc(pend["p"])),
+                                 what="admin login changed")
+                    except Exception as e:
+                        print("[admin-login] telegram failed:", e)
+                    flash("Admin username and password changed. The new login was sent to your Telegram bot.", "ok")
+                else:
+                    rl_hit("otp:-2")
+                    flash(msg, "err")
+        elif a == "cancel":
+            set_setting("adm_cred_pending", "")
+            session.pop("adm_cred_sid", None)
+        return redirect("/admin/security")
+    return render_template("admin_security.html", pend=bool(pend), pend_user=(pend or {}).get("u", ""),
+                           cur_user=ADMIN_USER, page="security")
 
 
 # ---------------------------------------------------------------- logo + look (admin)
@@ -6449,6 +6749,10 @@ botmake.setup(app, data_dir=DATA_DIR, q=q, db=db, get_setting=get_setting, set_s
               tz_offset=TZ_OFFSET, notify_admin=_bm_notify_owner)
 
 # ---- RESET RELAY (auto key reset through a Telegram account) -> resetrelay.py
+try:
+    ADMIN_USER = get_setting("admin_user") or ADMIN_USER      # saved from Admin > Admin Login
+except Exception as _e:
+    print("[admin-user] %s" % _e)
 import extras  # noqa: E402
 extras.setup(app, q=q, get_setting=get_setting, set_setting=set_setting, admin_required=admin_required,
              api_enabled=api_enabled, status={"tahir": prov_status, "vsh": vsh_status, "lic": lic_status}, rates={"tahir": tahir_rate, "vsh": vsh_rate, "lic": lic_rate}, resync=lambda: auto_price_run(),

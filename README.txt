@@ -1,3 +1,18 @@
+---- v11: ELITE API + ADMIN LOGIN CHANGE (username / password with a Telegram code) ----
+ELITE API (EliteHaxX reseller API)  -> Admin > Elite API (new menu item)
+ * Type the Server link once + the API token (ehx_...) and press Connect: "Connect successful" + balance in Coins. "Check Balance" button, ON/OFF switch.
+ * The page lists every Elite product with its Plan IDs (tap to copy) and shows which of your plans already use each ID.
+ * Manual product + Elite plans: Admin > Products > add product (example "Elite Haxs") + plans as usual. In each plan set Key source = "Elite API" and type the Elite PLAN ID in the small box that appears, then Save (or "Save all changes").
+   Only the Plan ID is typed; the Product ID is found by the panel itself. Buying (customer / reseller / bot) calls POST /accounts with an Idempotency-Key (a retry can never charge twice) and delivers the ELITE key. API failed = balance refunded; timeout = admin alert, no blind refund.
+ * A plan whose Elite Plan ID is not in the Elite list (or is switched off there) shows "Out of stock".
+ * Reset device is NOT added yet (as requested).
+ADMIN LOGIN CHANGE -> Admin > Admin Login (new menu item)
+ * Type new username + password (twice) -> "Send code": a 6-digit code goes to the admin Telegram bot. The change happens only after the code is typed here.
+ * After the change the new username + password are sent to the admin bot automatically. The password is saved hashed. The old login stops working at once. Wrong code 5 times = locked.
+ * Works with the bot command /admin <password> too (uses the new password).
+ * The name inside the Admin AI chat title updates after the next restart.
+Files changed: app.py, templates_ui8.py, aiextra.py.
+
 ---- v10: LICENSE API (3rd API: server link + API token) ----
 Admin > License API (new menu item, next to VIP Seller Hub).
  * Connection tab: type the Server link (e.g. https://licensepanel.shop) + API token, press Connect -> "Connect successful" + balance. "Check Balance" button. ON/OFF switch. Price multiplier (1 = prices already in INR).

@@ -21,7 +21,7 @@ def out_of_stock(src, pid):
 def watch():
     while True:
         time.sleep(120)
-        for src, load in (("tahir", "load_catalog"), ("vsh", "vsh_load_catalog"), ("lic", "lic_load_catalog")):
+        for src, load in (("tahir", "load_catalog"), ("vsh", "vsh_load_catalog"), ("lic", "lic_load_catalog"), ("elite", "elite_load_catalog")):
             try:
                 if A["api_enabled"](src):
                     A[load](refresh=True)
