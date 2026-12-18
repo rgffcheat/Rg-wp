@@ -1,3 +1,27 @@
+---- v10: LICENSE API (3rd API: server link + API token) ----
+Admin > License API (new menu item, next to VIP Seller Hub).
+ * Connection tab: type the Server link (e.g. https://licensepanel.shop) + API token, press Connect -> "Connect successful" + balance. "Check Balance" button. ON/OFF switch. Price multiplier (1 = prices already in INR).
+ * All Products tab: shows every product with its Product ID and Plan IDs. Box "Product IDs": type e.g. 1, 4 to see / import only those products (empty = ALL).
+   Import whole product / selected / ALL shown, with reseller % and user % markup, Sync prices, NEW marks, Auto Price (own ON/OFF + %), same as VIP Seller Hub.
+ * Imported plans are mode "Main API" with the label "License API #plan_id"; customers / resellers / bots buy them like any other plan (stock first, then the API; refund if the API fails; no auto refund on timeout).
+ * Product ID / Plan ID on YOUR site: Admin > Products > "Change IDs" (same as Tahir / VIP); the id memory also works for License API products.
+ * Low-balance Telegram alert, auto out-of-stock, delivery-failed alert and Admin AI import now include License API (source "lic").
+Files changed: app.py, templates_ui8.py (NEW), aiextra.py, extras.py, idkeep.py. Nothing else to do: upload and restart.
+
+---- v9: ID LIST + CHANGE IDs + SHOWN / HIDDEN LISTS + NO MORE PAGE JUMP ----
+Admin > Products:
+ * top card "Product ID & Plan ID list": every product and plan with its ID (tap to copy) + "Old IDs of deleted products / plans" (remembered by the panel).
+ * inside every product: "Change IDs": type the Product ID / any Plan ID you want and press Set ID. Everything that uses the id moves with it (plans, stock keys, special prices, unlimited passes, sub-reseller prices). A number already used by another product / plan is refused.
+   Use it after Delete + add again (Tahir / VIP / manual) to put the OLD ids back, so reseller bots keep working.
+ * products are now in two lists: "Shown products" and "Hidden products".
+ * every product shows its "ID n" next to the name.
+Fixed: after Save / Delete / Hide the page no longer jumps to the top and glides down (the site had smooth-scroll on; the page now stays exactly where it was).
+Files changed: idkeep.py, idui.py (NEW), app.py, nav.js.
+
+---- STABLE ID v2 (Tahir <-> VIP switch keeps the SAME product id / plan id) ----
+The id memory is now tolerant: "PUBG Mobile" = "Pubg-Mobile [VIP]" (case, spaces, symbols, bracket text and the words vip / tahir / api are ignored), and a plan gets its old id back when product + duration (days / hours) are the same, even if Tahir and VIP wrote the plan name differently ("1 Day" / "Day 1").
+Files changed: idkeep.py only. Nothing else to do: upload and restart.
+
 ---- ADMIN AI: DELETE ALL PRODUCTS + ADD THE SAME ONES AGAIN (rebuild_products) ----
 Tell the Admin AI e.g. "delete all products and add them again exactly as they were, Tahir 30% reseller / 40% user, VIP 20%".
 It shows ONE card (Confirm / Cancel). On Confirm the products + plans are deleted and put back in ONE step with the SAME ids, names, line order, hidden/visible and icons; only products that existed come back, nothing new from the API.

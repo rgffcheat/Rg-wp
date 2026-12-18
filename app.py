@@ -703,7 +703,7 @@ def vsh_markups():
 
 
 def api_enabled(source):
-    key = "api_%s_enabled" % ("vsh" if source == "vsh" else "tahir")
+    key = "api_%s_enabled" % (source if source in ("vsh", "lic") else "tahir")
     return get_setting(key, "1") != "0"
 
 
@@ -899,6 +899,163 @@ def _vsh_flat_product_name(p):
     return cut or nm
 
 
+# ---- LICENSE API (licensepanel.shop style: header X-API-Key, GET /api/v1/connect | balance | products?ids=1,4, POST /api/v1/purchase)
+def lic_base():
+    return (get_setting("lic_base") or "").strip().rstrip("/")
+
+
+def lic_token():
+    return (get_setting("lic_token") or "").strip()
+
+
+def lic_rate():
+    """Multiplier applied to the prices of this API (1 = prices are already in INR)."""
+    r = num(get_setting("lic_rate", "1"), 1.0)
+    return r if r > 0 else 1.0
+
+
+def lic_markups():
+    mr, mu = markups()
+    return (max(num(get_setting("lic_markup_reseller", "%g" % mr), mr), 0.0),
+            max(num(get_setting("lic_markup_user", "%g" % mu), mu), 0.0))
+
+
+def lic_ids():
+    """Product IDs the admin wants to see (empty list = ALL products)."""
+    out = []
+    for x in re.split(r"[\s,;]+", get_setting("lic_ids") or ""):
+        if x.isdigit() and int(x) not in out:
+            out.append(int(x))
+    return out
+
+
+def lic_visible(cat):
+    """Products of a catalog that match the Product IDs the admin typed (nothing typed = all products)."""
+    ids = {str(i) for i in lic_ids()}
+    prods = (cat or {}).get("products") or []
+    return [p for p in prods if str(p.get("product_id")) in ids] if ids else list(prods)
+
+
+def lic_call(path, params=None, method="GET", body=None, _retried=False):
+    """Call the License API. Never retries a purchase; a timeout after the POST is reported as ProvUnknown."""
+    tok, base = lic_token(), lic_base()
+    if not base:
+        raise ValueError("Server link not set (Admin > License API)")
+    if not tok:
+        raise ValueError("API token not set (Admin > License API)")
+    headers = {"X-API-Key": tok, "Accept": "application/json"}
+    try:
+        if method.upper() == "GET":
+            r = requests.get(base + path, params=params or {}, headers=headers, timeout=30)
+        else:
+            r = requests.post(base + path, json=body or {}, headers=headers, timeout=90)
+    except requests.ConnectTimeout:
+        raise ValueError("License API not reachable (timeout) - check the server link")
+    except requests.ConnectionError:
+        raise ValueError("License API not reachable - check the server link")
+    except requests.Timeout:
+        if method.upper() == "GET":
+            raise ValueError("The License API took too long to answer")
+        raise ProvUnknown("The License API took too long to answer")
+    try:
+        j = r.json()
+    except ValueError:
+        raise ValueError("License API HTTP %s (not JSON) - check the server link" % r.status_code)
+    if not isinstance(j, dict):
+        raise ValueError("License API HTTP %s (unexpected answer)" % r.status_code)
+    err = str(j.get("error") or j.get("message") or "")[:150]
+    if r.status_code == 401:
+        raise ValueError(err or "Token invalid or revoked")
+    if r.status_code == 403:
+        raise ValueError(err or "Forbidden (IP not allowed?)")
+    if r.status_code == 429:
+        if not _retried and method.upper() == "GET":
+            time.sleep(5)
+            return lic_call(path, params, method, body, _retried=True)
+        raise ValueError(err or "Rate limit reached - try again in a minute")
+    if r.status_code >= 500:
+        raise ValueError("Server error %s: %s" % (r.status_code, err or "try again"))
+    return j
+
+
+def lic_status():
+    """Connect test = GET /api/v1/connect -> remembered in settings."""
+    raw = None
+    try:
+        raw = lic_call("/api/v1/connect")
+        if not raw.get("connected"):
+            raise ValueError(str(raw.get("message") or raw.get("error") or "Not connected")[:150])
+        bal = _first_num(raw, ("balance",))
+        if bal is None:
+            bal = _first_num(lic_call("/api/v1/balance"), ("balance",))
+        st = dict(ok=True, balance=bal if bal is not None else 0.0, has_bal=bal is not None, msg="Connect successful",
+                  cur="INR", username=str(raw.get("username") or ""))
+    except Exception as e:
+        st = dict(ok=False, msg=str(e)[:150])
+    st["ts"] = int(time.time())
+    st["raw"] = json.dumps(raw, ensure_ascii=False)[:1500] if raw is not None else ""
+    set_setting("lic_status", json.dumps(st))
+    return st
+
+
+def lic_load_catalog(refresh=False):
+    """Products of the License API (GET /api/v1/products, optionally only the IDs saved in lic_ids). Cached in settings."""
+    if not refresh:
+        try:
+            cached = json.loads(get_setting("lic_catalog"))
+            if isinstance(cached, dict) and isinstance(cached.get("products"), list) and cached.get("products"):
+                return cached
+        except (ValueError, TypeError):
+            pass
+    raw = lic_call("/api/v1/products")          # always the FULL list: stock / price checks of imported plans need it
+    if raw.get("success") is False or raw.get("ok") is False:
+        raise ValueError(str(raw.get("error") or raw.get("message") or "Request failed")[:150])
+    rate = lic_rate()
+    groups = []
+    for n, p in enumerate(raw.get("products") or [], 1):
+        if not isinstance(p, dict):
+            continue
+        pid = p.get("product_id", p.get("id", n))
+        gname = str(p.get("name") or p.get("product_name") or "Product %s" % pid).strip()
+        plans = []
+        for v in p.get("plans") or []:
+            if not isinstance(v, dict) or v.get("plan_id", v.get("id")) in (None, ""):
+                continue
+            vid = str(v.get("plan_id", v.get("id"))).strip()
+            api_price = _first_num(v, ("price", "cost", "amount")) or 0.0
+            vdays, vhours, vname = duration_parts(v.get("name") or v.get("duration") or ("Plan %s" % vid), v)
+            stock = v.get("stock", v.get("available", v.get("in_stock")))
+            avail = True if stock in (None, "") else (str(stock).lower() not in ("0", "false", "no", "out", "unavailable"))
+            plans.append(dict(plan_id=vid, name=vname, days=vdays, hours=vhours, price=round(api_price * rate, 2),
+                              api_price=api_price, available=avail))
+        if plans:
+            groups.append(dict(product_id=str(pid), name=gname, plans=plans))
+    obj = dict(ts=int(time.time()), products=groups, product_count=len(groups),
+               variant_count=sum(len(x["plans"]) for x in groups),
+               raw_preview=(json.dumps(raw, ensure_ascii=False)[:3500] if not groups else ""))
+    set_setting("lic_catalog", json.dumps(obj))
+    api_mark_seen("lic", obj)
+    return obj
+
+
+def lic_generate_key(plan_id, idem=""):
+    """Buy exactly ONE key (POST /api/v1/purchase). Never retried: a timeout = outcome unknown (ProvUnknown)."""
+    try:
+        pid = int(str(plan_id).strip())
+    except ValueError:
+        pid = str(plan_id).strip()
+    r = lic_call("/api/v1/purchase", method="POST", body={"plan_id": pid})
+    if not r.get("success"):
+        raise ValueError(str(r.get("error") or r.get("message") or "failed")[:150])
+    key = r.get("key")
+    if isinstance(key, str) and key.strip():
+        return key.strip()
+    key = _extract_vsh_key(r)
+    if not key:
+        raise ValueError("License API did not return a key. Raw response: %s" % json.dumps(r, ensure_ascii=False)[:180])
+    return key
+
+
 # ---- v18.8: NEW hacks on top. The first time a product / plan is seen from an API is remembered.
 NEW_SECS = 3 * 86400          # a product / plan is shown as NEW for 3 days after it first appears
 
@@ -1086,7 +1243,7 @@ def catalog(rid, with_unl=False):
     out = []
     user = role_of(rid) == "user"
     pro = role_of(rid) == "pro"
-    en = {"tahir": api_enabled("tahir"), "vsh": api_enabled("vsh")}
+    en = {"tahir": api_enabled("tahir"), "vsh": api_enabled("vsh"), "lic": api_enabled("lic")}
     stock = {r[0]: r[1] for r in q("SELECT plan_id, COUNT(*) FROM stock WHERE used=0 GROUP BY plan_id")}
     me_ = q("SELECT parent_id FROM resellers WHERE id=?", (rid,), one=True)
     par = int(me_["parent_id"] or 0) if (me_ and not user) else 0          # sub-reseller: price = parent's price + his markup
@@ -1103,7 +1260,7 @@ def catalog(rid, with_unl=False):
         plans = []
         for pl in by_prod.get(p["id"], []):
             src = (pl["prov_src"] or "").lower()
-            if pl["mode"] == "provider" and (src not in ("tahir", "vsh") or not en.get(src, True)) and not stock.get(pl["id"], 0):
+            if pl["mode"] == "provider" and (src not in ("tahir", "vsh", "lic") or not en.get(src, True)) and not stock.get(pl["id"], 0):
                 continue
             gone = pl["mode"] == "provider" and not stock.get(pl["id"], 0) and aiextra.out_of_stock(src, pl["prov_pid"])
             if user:
@@ -1229,11 +1386,11 @@ def buy(rid, plan_id, via="panel"):
         if mode in ("provider", "api"):
             stock_row = c.execute("SELECT * FROM stock WHERE plan_id=? AND used=0 ORDER BY id LIMIT 1", (plan_id,)).fetchone()
         if mode == "provider" and not stock_row:
-            if not pl["prov_pid"] or provider_src not in ("tahir", "vsh"):
+            if not pl["prov_pid"] or provider_src not in ("tahir", "vsh", "lic"):
                 raise ValueError("This plan is not linked to a supported API. Re-import it from the provider.")
             if not api_enabled(provider_src):
                 raise ValueError("%s API is currently OFF. Please choose another provider plan." %
-                                 ("VIP Seller Hub" if provider_src == "vsh" else "Tahir"))
+                                 {"vsh": "VIP Seller Hub", "lic": "License"}.get(provider_src, "Tahir"))
         if mode == "provider" and not stock_row and aiextra.out_of_stock(provider_src, pl["prov_pid"]):
             raise ValueError("Out of stock")
         if stock_row is not None:
@@ -1270,6 +1427,8 @@ def buy(rid, plan_id, via="panel"):
                 idem = "rs-%s-%s-%s-%s" % (rid, plan_id, now, secrets.token_hex(4))
                 if provider_src == "vsh":
                     key = vsh_generate_key(pl["prov_pid"], idem, pl["prov_meta"] or "")
+                elif provider_src == "lic":
+                    key = lic_generate_key(pl["prov_pid"], idem)
                 else:
                     key = prov_generate(pl["prov_pid"], idem)
             else:
@@ -3419,8 +3578,8 @@ def admin_products():
             plid = int(request.form["plan_id"])
             old = q("SELECT days,hours,name,prov_pid,prov_src FROM plans WHERE id=?", (plid,), one=True)
             mode = request.form.get("mode", "stock")
-            if old and mode == "provider" and (not old["prov_pid"] or old["prov_src"] not in ("tahir", "vsh")):
-                flash("This plan is not linked to Tahir or VIP Seller Hub. Import it from the correct API first.", "err")
+            if old and mode == "provider" and (not old["prov_pid"] or old["prov_src"] not in ("tahir", "vsh", "lic")):
+                flash("This plan is not linked to Tahir, VIP Seller Hub or License API. Import it from the correct API first.", "err")
             elif old:
                 same = old["days"] == days and (old["hours"] or 0) == hours
                 name = old["name"] if same else plan_label(days, hours)
@@ -3446,7 +3605,7 @@ def admin_products():
                     mode = it.get("mode") or old["mode"] or "stock"
                     if mode not in ("stock", "api", "random", "provider"):
                         mode = old["mode"] or "stock"
-                    if mode == "provider" and (not old["prov_pid"] or old["prov_src"] not in ("tahir", "vsh")):
+                    if mode == "provider" and (not old["prov_pid"] or old["prov_src"] not in ("tahir", "vsh", "lic")):
                         n_bad += 1
                         continue
                     same = old["days"] == days and (old["hours"] or 0) == hours
@@ -3496,6 +3655,19 @@ def admin_products():
             flash("Product visibility updated", "ok")
         elif a == "del_product":
             q("DELETE FROM products WHERE id=?", (int(request.form["product_id"]),), commit=True)
+        elif a in ("set_product_id", "set_plan_id"):
+            _kind = "p" if a == "set_product_id" else "l"
+            _c = db()
+            try:
+                idkeep.change_id(_c, _kind, request.form.get("product_id" if _kind == "p" else "plan_id"), request.form.get("new_id"))
+                _SET_CACHE.clear()
+                flash("%s ID saved: %s" % ("Product" if _kind == "p" else "Plan", int(request.form.get("new_id"))), "ok")
+            except ValueError as _e:
+                flash(str(_e), "err")
+            except sqlite3.Error as _e:
+                flash("Could not change the ID: %s" % _e, "err")
+            finally:
+                _c.close()
         return redirect("/admin/products")
     stock_n = {r[0]: r[1] for r in q("SELECT plan_id, COUNT(*) FROM stock WHERE used=0 GROUP BY plan_id")}
     by_prod = {}
@@ -3503,7 +3675,16 @@ def admin_products():
         by_prod.setdefault(pl["product_id"], []).append(dict(pl=pl, stock=stock_n.get(pl["id"], 0)))
     prods = [dict(p=p, plans=by_prod.get(p["id"], []))
              for p in q("SELECT * FROM products ORDER BY (CASE WHEN pos>0 THEN pos ELSE id END), id")]
-    return render_template("admin_products.html", prods=prods, page="products")
+    try:
+        _c = db()
+        try:
+            idmem = idkeep.remembered(_c)
+        finally:
+            _c.close()
+    except Exception as _e:
+        print("[idkeep] %s" % _e)
+        idmem = []
+    return render_template("admin_products.html", prods=prods, idmem=idmem, page="products")
 
 
 
@@ -4574,6 +4755,197 @@ def admin_vsh_products():
                            ap=ap_conf_src("vsh"), ap_st=ap_st, n_new=sum(1 for g in groups if g["new"]))
 
 
+# ---------------------------------------------------------------- admin: LICENSE API (third API: server link + token)
+@app.route("/admin/lic", methods=["GET", "POST"])
+@admin_required
+def admin_lic():
+    if request.method == "POST":
+        act = request.form.get("action")
+        if act == "toggle":
+            set_setting("api_lic_enabled", "0" if api_enabled("lic") else "1")
+            flash("License API is now %s." % ("ON" if api_enabled("lic") else "OFF"), "ok")
+            return redirect("/admin/lic")
+        if act == "save":
+            base = re.sub(r"/+$", "", request.form.get("base", "").strip())
+            if base and not re.match(r"^https?://[^\s]+$", base):
+                flash("Server link must start with https://", "err")
+                return redirect("/admin/lic")
+            if base and base != lic_base():
+                set_setting("lic_base", base)
+                set_setting("lic_catalog", "")
+            tok = request.form.get("token", "").strip()
+            if tok and tok != lic_token():
+                set_setting("lic_token", tok)
+                set_setting("lic_catalog", "")            # other account -> old product list is useless
+            rate = num(request.form.get("rate"), lic_rate())
+            if rate > 0 and rate != lic_rate():
+                set_setting("lic_rate", "%g" % rate)
+                set_setting("lic_catalog", "")
+        st = lic_status()
+        if st["ok"]:
+            flash("Connect successful (%s) - balance %s" % (st.get("username") or "account", _cur(st["balance"])), "ok")
+        else:
+            flash("Not connected: %s" % st["msg"], "err")
+        return redirect("/admin/lic")
+    try:
+        st = json.loads(get_setting("lic_status"))
+    except ValueError:
+        st = None
+    tok = lic_token()
+    return render_template("admin_lic.html", tail=tok[-4:] if tok else "", st=st, base=lic_base(), rate=lic_rate(),
+                           enabled=api_enabled("lic"), page="lic")
+
+
+@app.route("/admin/lic/products", methods=["GET", "POST"])
+@admin_required
+def admin_lic_products():
+    mr0, mu0 = lic_markups()
+    if request.method == "POST" and request.form.get("action") == "set_ids":      # choose which Product IDs to load
+        raw_ids = request.form.get("ids", "")
+        ids = []
+        for x in re.split(r"[\s,;]+", raw_ids):
+            if x.isdigit() and int(x) not in ids:
+                ids.append(int(x))
+        set_setting("lic_ids", ",".join(map(str, ids)))
+        flash("Showing product IDs: %s" % (", ".join(map(str, ids)) if ids else "ALL products"), "ok")
+        return redirect("/admin/lic/products")
+    if request.method == "POST" and request.form.get("action") in ("ap_save", "ap_run"):
+        if request.form.get("action") == "ap_save":
+            set_setting("lic_auto_price_on", "1" if request.form.get("ap_on") else "0")
+            set_setting("lic_auto_price_pct_reseller", "%g" % max(num(request.form.get("ap_pr"), 5.0), 0.0))
+            set_setting("lic_auto_price_pct_user", "%g" % max(num(request.form.get("ap_pu"), 5.0), 0.0))
+            flash("License API auto price saved (%s)." % ("ON" if ap_conf_src("lic")["on"] else "OFF"), "ok")
+        else:
+            st = auto_price_run(force=True, only="lic")
+            if st is None:
+                flash("A price check is already running. Try again in a moment.", "err")
+            elif st["errors"]:
+                flash("Checked %d plan(s), %d raised. Problem: %s" % (st["checked"], st["changed"], "; ".join(st["errors"])), "err")
+            else:
+                flash("License API: checked %d plan(s). Prices raised: %d." % (st["checked"], st["changed"]), "ok")
+        return redirect("/admin/lic/products")
+    if request.method == "POST":
+        mr = max(num(request.form.get("mk_res"), mr0), 0.0)
+        mu = max(num(request.form.get("mk_user"), mu0), 0.0)
+        set_setting("lic_markup_reseller", "%g" % mr)
+        set_setting("lic_markup_user", "%g" % mu)
+        scope = request.form.get("scope")
+        try:
+            cat = lic_load_catalog(refresh=(scope == "sync"))
+        except Exception as e:
+            flash("Could not load products: %s" % e, "err")
+            return redirect("/admin/lic/products")
+        rows = {}
+        for p in cat.get("products", []):
+            for pl in p.get("plans") or []:
+                rows[str(pl["plan_id"])] = (p, pl)
+
+        def prices(cost):
+            return round(cost * (1 + mr / 100.0), 2), round(cost * (1 + mu / 100.0), 2)
+        if scope == "sync":
+            n = 0
+            for pl in q("SELECT id, prov_pid FROM plans WHERE prov_src='lic'"):
+                hit = rows.get(str(pl["prov_pid"]))
+                if hit:
+                    cost = float(hit[1].get("price") or 0)
+                    rp, up = prices(cost)
+                    d_days, d_hours, d_name = duration_parts(hit[1].get("name"), hit[1])
+                    q("UPDATE plans SET name=?, days=?, hours=?, cost=?, price=?, user_price=? WHERE id=?",
+                      (d_name, d_days, d_hours, cost, rp, up, pl["id"]), commit=True)
+                    n += 1
+            flash("Prices updated for %d imported plan(s): reseller +%g%%, user +%g%%." % (n, mr, mu), "ok")
+            return redirect("/admin/lic/products")
+        vis = lic_visible(cat)
+        if scope == "all":
+            ids = [str(pl["plan_id"]) for p in vis for pl in p.get("plans") or []]
+        elif (scope or "").startswith("g:"):
+            gid = scope[2:]
+            ids = [str(pl["plan_id"]) for p in vis if str(p.get("product_id")) == gid
+                   for pl in p.get("plans") or []]
+        else:
+            ids = []
+            for gid in request.form.getlist("gid"):
+                for p in vis:
+                    if str(p.get("product_id")) == gid:
+                        ids.extend(str(pl["plan_id"]) for pl in p.get("plans") or [])
+            ids.extend(str(x) for x in request.form.getlist("pid") if str(x) in rows)
+            ids = [x for n_, x in enumerate(ids) if x in rows and x not in ids[:n_]]
+        if not ids:
+            flash("Nothing selected. Tick the products / plans you want to add.", "err")
+            return redirect("/admin/lic/products")
+        overwrite = bool(request.form.get("overwrite"))
+        new_pl = upd = skip = new_pr = 0
+        for pid in ids:
+            p, pl = rows[pid]
+            cost = float(pl.get("price") or 0)
+            rp, up = prices(cost)
+            ex = q("SELECT id FROM plans WHERE prov_pid=? AND prov_src='lic'", (str(pid),), one=True)
+            if ex:
+                d_days, d_hours, d_name = duration_parts(pl.get("name"), pl)
+                if overwrite:
+                    q("UPDATE plans SET name=?, days=?, hours=?, cost=?, price=?, user_price=? WHERE id=?",
+                      (d_name, d_days, d_hours, cost, rp, up, ex["id"]), commit=True)
+                    upd += 1
+                else:
+                    q("UPDATE plans SET name=?, days=?, hours=? WHERE id=?", (d_name, d_days, d_hours, ex["id"]), commit=True)
+                    skip += 1
+                continue
+            pname = (p.get("name") or "Product").strip()
+            pr = q("SELECT id FROM products WHERE lower(name)=lower(?) OR lower(src_name)=lower(?) ORDER BY id",
+                   (pname, pname), one=True)
+            if pr:
+                prid = pr["id"]
+            else:
+                prid = q("INSERT INTO products(name,src_name,pos) VALUES(?,?,?)", (pname, pname, next_prod_pos()), commit=True)
+                new_pr += 1
+            days, hours, name = duration_parts(pl.get("name"), pl)
+            q("INSERT INTO plans(product_id,name,days,hours,price,user_price,cost,mode,prov_pid,prov_src,prov_meta) VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+              (prid, name, max(days, 1), hours, rp, up, cost, "provider", pid, "lic", ""), commit=True)
+            new_pl += 1
+        flash("Added %d plan(s) (%d new product(s)). Prices updated: %d. Already there (skipped): %d."
+              % (new_pl, new_pr, upd, skip), "ok")
+        return redirect("/admin/lic/products")
+    cat, err = None, None
+    try:
+        stale = True
+        try:
+            stale = time.time() - int(json.loads(get_setting("lic_catalog")).get("ts") or 0) > 300
+        except (ValueError, AttributeError, TypeError):
+            pass
+        fresh = bool(request.args.get("refresh")) or stale
+        cat = lic_load_catalog(refresh=fresh)
+        if fresh and ap_conf_src("lic")["on"]:
+            try:
+                auto_price_run(only="lic", cats={"lic": cat})
+            except Exception as e:
+                print("[auto-price lic] %s" % e)
+    except Exception as e:
+        err = str(e)
+        try:
+            cat = json.loads(get_setting("lic_catalog"))
+        except ValueError:
+            cat = None
+    if err:
+        flash("Could not load products: %s" % err, "err")
+    mine = {str(r["prov_pid"]): r for r in q("SELECT prov_pid, price, user_price FROM plans WHERE prov_src='lic'")}
+    groups = []
+    for p in lic_visible(cat):
+        plans = []
+        for pl in p.get("plans") or []:
+            plans.append(dict(pid=str(pl["plan_id"]), name=pl.get("name") or "", cost=float(pl.get("price") or 0),
+                              avail=pl.get("available", True), mine=mine.get(str(pl["plan_id"]))))
+        groups.append(dict(id=p.get("product_id"), name=(p.get("name") or "Product").strip(), plans=plans,
+                           added=sum(1 for x in plans if x["mine"])))
+    api_new_sort("lic", groups)
+    try:
+        ap_st = json.loads(get_setting("auto_price_status_lic", "") or "null")
+    except ValueError:
+        ap_st = None
+    return render_template("admin_lic_products.html", groups=groups, cat=cat, mr=mr0, mu=mu0, page="lic",
+                           ap=ap_conf_src("lic"), ap_st=ap_st, n_new=sum(1 for g in groups if g["new"]),
+                           ids_text=", ".join(map(str, lic_ids())))
+
+
 # ---------------------------------------------------------------- logo + look (admin)
 LOGO_MAX_BYTES = 8 * 1024 * 1024
 
@@ -5338,12 +5710,12 @@ def ap_conf_src(src):
     """v18.8: settings for one API. VIP Seller Hub has its own switch + % (set on its All Products page);
     until they are saved there it uses the same values as the Auto Price page."""
     cf = ap_conf()
-    if src == "vsh":
+    if src in ("vsh", "lic"):
         g = cf
         cf = dict(cf)
-        cf["on"] = get_setting("vsh_auto_price_on", "1" if g["on"] else "0") != "0"
-        cf["pr"] = max(num(get_setting("vsh_auto_price_pct_reseller", "%g" % g["pr"]), g["pr"]), 0.0)
-        cf["pu"] = max(num(get_setting("vsh_auto_price_pct_user", "%g" % g["pu"]), g["pu"]), 0.0)
+        cf["on"] = get_setting("%s_auto_price_on" % src, "1" if g["on"] else "0") != "0"
+        cf["pr"] = max(num(get_setting("%s_auto_price_pct_reseller" % src, "%g" % g["pr"]), g["pr"]), 0.0)
+        cf["pu"] = max(num(get_setting("%s_auto_price_pct_user" % src, "%g" % g["pu"]), g["pu"]), 0.0)
     return cf
 
 
@@ -5354,6 +5726,11 @@ def _ap_costs(src, cat=None):
             return None
         cat = cat or load_catalog(refresh=True)
         return {str(pid): float(pl.get("price") or 0) for pid, (_p, pl) in catalog_plans(cat).items()}
+    if src == "lic":
+        if not lic_token() or not lic_base():
+            return None
+        cat = cat or lic_load_catalog(refresh=True)
+        return {str(pl["plan_id"]): float(pl.get("price") or 0) for p in cat.get("products", []) for pl in p.get("plans") or []}
     if not vsh_token():
         return None
     cat = cat or vsh_load_catalog(refresh=True)
@@ -5373,7 +5750,7 @@ def auto_price_run(force=False, only=None, cats=None):
         cats = cats or {}
         changes, errors, checked = [], [], 0
         ran = False
-        for src, label in (("tahir", "Tahir API"), ("vsh", "VIP Seller Hub")):
+        for src, label in (("tahir", "Tahir API"), ("vsh", "VIP Seller Hub"), ("lic", "License API")):
             if only and src != only:
                 continue
             cf = ap_conf_src(src)
@@ -5529,7 +5906,7 @@ threading.Thread(target=backup_worker, daemon=True, name="auto-backup").start()
 threading.Thread(target=auto_price_worker, daemon=True, name="auto-price").start()
 bot.start()                                   # Telegram bot (login codes, alerts, device approval)
 
-from templates_ui7 import TEMPLATES, ic  # noqa: E402
+from templates_ui8 import TEMPLATES, ic  # noqa: E402
 from markupsafe import Markup  # noqa: E402
 app.jinja_env.globals["ic"] = ic
 
@@ -5586,6 +5963,8 @@ if _o1 in _pm:
 if _o2 in _pm:
     _pm = _pm.replace(_o2, "#{{pl.prov_pid}}</span> " + _STK + "{% endif %}\n<form method=post style=\"display:inline\" onsubmit=\"return confirm('Delete plan?')\">", 1)
 TEMPLATES["admin_products.html"] = _pm
+import idui  # noqa: E402
+idui.patch(TEMPLATES)
 
 TEMPLATES["admin_manual_keys.html"] = """{% extends 'abase.html' %}{% block c %}
 {% if cur %}<a href="/admin/manual-keys">{{ic('back',16)}} All products</a><h2>{{ic('key',24)}} {{cur.name}}</h2>
@@ -6072,7 +6451,7 @@ botmake.setup(app, data_dir=DATA_DIR, q=q, db=db, get_setting=get_setting, set_s
 # ---- RESET RELAY (auto key reset through a Telegram account) -> resetrelay.py
 import extras  # noqa: E402
 extras.setup(app, q=q, get_setting=get_setting, set_setting=set_setting, admin_required=admin_required,
-             api_enabled=api_enabled, status={"tahir": prov_status, "vsh": vsh_status}, rates={"tahir": tahir_rate, "vsh": vsh_rate}, resync=lambda: auto_price_run(),
+             api_enabled=api_enabled, status={"tahir": prov_status, "vsh": vsh_status, "lic": lic_status}, rates={"tahir": tahir_rate, "vsh": vsh_rate, "lic": lic_rate}, resync=lambda: auto_price_run(),
              send=lambda text: bool(tg_admin()) and bot.send(tg_admin(), text, what="low API balance"))
 
 import resetrelay  # noqa: E402

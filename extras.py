@@ -60,7 +60,8 @@ PAGE = """{% extends 'abase.html' %}{% block c %}<h2>Maintenance &amp; Pro Resel
 {% if nocost %}<p class=hint>{{nocost}} plan(s) have no provider cost, so Pro accounts pay the normal reseller price on them.</p>{% endif %}</div>
 <div class=card><h3>Dollar rate (Rs for 1 USD)</h3><form method=post class=row><input type=hidden name=a value=rate>
 <label>Tahir <input name=tahir type=number step=any min=0.01 value="{{rt}}" style="width:90px"></label>
-<label>VIP Seller Hub <input name=vsh type=number step=any min=0.01 value="{{rv}}" style="width:90px"></label><button>Save &amp; update prices</button></form>
+<label>VIP Seller Hub <input name=vsh type=number step=any min=0.01 value="{{rv}}" style="width:90px"></label>
+<label>License API <input name=lic type=number step=any min=0.01 value="{{rl}}" style="width:90px"></label><button>Save &amp; update prices</button></form>
 <p class=hint>If VIP Seller Hub already sends prices in Rs, keep its value 1.</p></div>
 <div class=card><h3>API low balance alert (Rs)</h3><form method=post class=row><input type=hidden name=a value=wallet>
 <input name=limit type=number step=any min=0 value="{{limit}}" style="width:120px"><button>Save</button></form></div>
@@ -78,7 +79,7 @@ def check_balances(only=None):
     """Telegram alert to the admin when a provider wallet drops below the limit (once per drop)."""
     get, put = H["get_setting"], H["set_setting"]
     with _bal_lock:
-        for src, label in (("tahir", "Tahir API"), ("vsh", "VIP Seller Hub")):
+        for src, label in (("tahir", "Tahir API"), ("vsh", "VIP Seller Hub"), ("lic", "License API")):
             if (only and src != only) or not H["api_enabled"](src) or not (get("%s_token" % src) or "").strip():
                 continue
             if only and time.time() - _last.get(src, 0) < 60:     # many purchases: do not flood the API
@@ -102,7 +103,7 @@ def check_balances(only=None):
 
 
 def check_later(src):
-    if src in ("tahir", "vsh"):
+    if src in ("tahir", "vsh", "lic"):
         threading.Thread(target=check_balances, args=(src,), daemon=True).start()
 
 
@@ -148,7 +149,7 @@ def setup(app, q, get_setting, set_setting, admin_required, api_enabled, status,
                     except ValueError:
                         pass
             elif f.get("a") == "rate":
-                for name in ("tahir", "vsh"):
+                for name in ("tahir", "vsh", "lic"):
                     try:
                         val = float(f.get(name, ""))
                     except ValueError:
@@ -165,6 +166,7 @@ def setup(app, q, get_setting, set_setting, admin_required, api_enabled, status,
                     set_setting("low_wallet_limit", "%g" % max(float(f.get("limit", "")), 0))
                     set_setting("low_wallet_tahir", "0")
                     set_setting("low_wallet_vsh", "0")
+                    set_setting("low_wallet_lic", "0")
                 except ValueError:
                     pass
             elif f.get("a") == "role" and f.get("role") in ("pro", "reseller"):
@@ -174,7 +176,7 @@ def setup(app, q, get_setting, set_setting, admin_required, api_enabled, status,
         return render_template_string(
             PAGE, page="pro", title="Pro Reseller", on=maint_on(), msg=get_setting("maint_msg", ""),
             day=get_setting("pro_add_day", "1"), hour=get_setting("pro_add_hour", "0"),
-            rt="%g" % H["rates"]["tahir"](), rv="%g" % H["rates"]["vsh"](),
+            rt="%g" % H["rates"]["tahir"](), rv="%g" % H["rates"]["vsh"](), rl="%g" % H["rates"]["lic"](),
             limit=get_setting("low_wallet_limit", "100"),
             nocost=q("SELECT COUNT(*) FROM plans WHERE COALESCE(cost,0)<=0", one=True)[0],
             rows=q("SELECT id, username, role FROM resellers WHERE deleted=0 AND COALESCE(parent_id,0)=0 ORDER BY username"))

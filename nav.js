@@ -39,7 +39,11 @@
     var sb = d.getElementById('sbal'), ob = document.getElementById('sbal'); if (sb && ob) ob.textContent = sb.textContent;
     var na = d.body.querySelectorAll('a[href]'), oa = document.body.querySelectorAll('a[href]');
     if (na.length === oa.length) { for (var i = 0; i < na.length; i++) { if (!ow.contains(oa[i]) && oa[i].className !== na[i].className) oa[i].className = na[i].className; } }
-    if (same) window.scrollTo(0, y); else window.scrollTo(0, 0);
+    /* the site CSS has scroll-behavior:smooth: scrollTo would first sit at the top and then glide down = the "page jumps down by itself" bug. Jump instantly instead. */
+    var de = document.documentElement, sbv = de.style.scrollBehavior;
+    de.style.scrollBehavior = 'auto';
+    window.scrollTo(0, same ? y : 0);
+    setTimeout(function () { de.style.scrollBehavior = sbv; }, 60);
   }
   function go(url, opts, btn) {
     return fetch(url, opts).then(function (res) {
