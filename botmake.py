@@ -1572,7 +1572,7 @@ def setup(app, **helpers):
     def bot_power(iid, action):
         """PART 3: start / stop / restart of his own bot"""
         r = request.r
-        if action not in ("start", "stop", "restart") or not re.fullmatch(r"[0-9a-f]{16}", iid):
+        if action not in ("start", "stop", "restart", "delete") or not re.fullmatch(r"[0-9a-f]{16}", iid):
             abort(404)
         row = row_by_iid(iid)
         if not row or int(row["ver"] or 1) < 2 or row["reseller_id"] != r["id"]:
@@ -1582,6 +1582,10 @@ def setup(app, **helpers):
             flash("Too many tries. Wait a few minutes.", "err")
             return redirect("/bot-make")
         H["rl_hit"]("botpow:%s" % r["id"])
+        if action == "delete":
+            delete_bot(iid)
+            flash("Bot deleted with all its data.", "ok")
+            return redirect("/bot-make")
         if action == "stop":
             set_desired(iid, "stopped")
             stop(iid)

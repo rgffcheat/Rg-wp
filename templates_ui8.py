@@ -84,22 +84,50 @@ for _k in list(T):
         T[_k] = T[_k].replace(_l3, _l4)
 
 # ---- Products page: key source "Elite API" + hand-typed Elite Plan ID
+import re
 _pr = T["admin_products.html"]
 _a = "{% if pl.prov_pid %}<option value=\"provider\" {{'selected' if pl.mode=='provider'}}>"
 assert _a in _pr
-_pr = _pr.replace(_a, "<option value=\"elite\" {{'selected' if pl.mode=='provider' and pl.prov_src=='elite'}}>Elite API</option>{% if pl.prov_pid and pl.prov_src!='elite' %}<option value=\"provider\" {{'selected' if pl.mode=='provider'}}>", 1)
+_hand = "".join("<option value=\"%s\" {{'selected' if pl.mode=='provider' and pl.prov_src=='%s'}}>%s</option>" % (v, v, l)
+                for v, l in (("vsh", "VIP Seller Hub"), ("tahir", "Tahir API"), ("elite", "Elite API")))
+_pr = _pr.replace(_a, _hand + "{% if pl.prov_pid and pl.prov_src not in ('elite','vsh','tahir') %}<option value=\"provider\" {{'selected' if pl.mode=='provider'}}>", 1)
 _b = "</option>{% endif %}</select></td>"
 assert _b in _pr
-_pr = _pr.replace(_b, "</option>{% endif %}</select>\n<input name=elite_pid class=epid value=\"{{pl.prov_pid if (pl.prov_src=='elite' and pl.mode=='provider') else ''}}\" placeholder=\"Elite Plan ID\" autocomplete=off style=\"width:100%;margin-top:6px;display:none;font-size:12px\"></td>", 1)
+_pr = _pr.replace(_b, "</option>{% endif %}</select>\n<input name=elite_pid class=epid value=\"{{pl.prov_pid if (pl.prov_src in ('elite','vsh','tahir') and pl.mode=='provider') else ''}}\" placeholder=\"Product ID\" autocomplete=off style=\"width:100%;margin-top:6px;display:none;font-size:12px\"></td>", 1)
 # show the Plan ID box only when "Elite API" is chosen
-_js = """<script>(function(){function sync(sel){var tr=sel.closest('tr');if(!tr)return;var b=tr.querySelector('.epid');if(b)b.style.display=sel.value==='elite'?'block':'none'}
-document.querySelectorAll('tr select[name=mode]').forEach(function(s){sync(s);s.addEventListener('change',function(){sync(s)})})})();</script>"""
+_js = """<script>(function(){var L={vsh:'VIP Product ID',tahir:'Tahir Product ID',elite:'Elite Plan ID'};
+function sync(s){var w=s.closest('tr')||s.form,b=w&&w.querySelector('.epid');if(!b)return;b.style.display=L[s.value]?'block':'none';b.placeholder=L[s.value]||''}
+document.querySelectorAll('select[name=mode]').forEach(function(s){var b=(s.closest('tr')||s.form).querySelector('.epid'),was=s.value,id=b?b.value:'';sync(s);
+s.addEventListener('change',function(){if(b)b.value=s.value===was?id:'';sync(s)})})})();</script>"""
+# Add Plan form: same three sources + ID box
+_c = "<option value=random>Auto-generate</option></select>"
+assert _c in _pr
+_pr = _pr.replace(_c, "<option value=random>Auto-generate</option><option value=vsh>VIP Seller Hub</option><option value=tahir>Tahir API</option><option value=elite>Elite API</option></select><input name=elite_pid class=epid autocomplete=off style=\"display:none;width:170px\">", 1)
 _k = _pr.rfind("{% endblock %}")
 _pr = _pr[:_k] + _js + _pr[_k:]
 # bulk save: also watch + send the Elite Plan ID
 _pr = _pr.replace("input[name=price],input[name=user_price],select[name=mode]'", "input[name=price],input[name=user_price],select[name=mode],input[name=elite_pid]'", 1)
 _pr = _pr.replace("mode:val(tr,'mode')}}", "mode:val(tr,'mode'),elite_pid:val(tr,'elite_pid')}}", 1)
 assert "elite_pid:val" in _pr and "input[name=elite_pid]" in _pr
+# ---- Add Product: name + any number of plans in ONE form
+_card = """<div class=card><h3>{{ic('box',20)}} Add Product</h3><form method=post id=pfull><input type=hidden name=action value=product_full>
+<input name=name placeholder="Product name" maxlength=80 required style="width:100%">
+<div id=prows></div>
+<button type=button class=o id=padd style="margin-top:10px">{{ic('plus')}} Add plan</button>
+<button class=g style="margin-top:10px">Save product</button></form>
+<template id=ptpl><div class=prow style="border-top:1px solid var(--bd);margin-top:10px;padding-top:10px;display:flex;flex-wrap:wrap;gap:6px">
+<input name=p_days type=number min=1 placeholder="Days" required style="width:90px"><select name=p_unit style="width:100px"><option value=days>Days</option><option value=hours>Hours</option></select><button type=button class="r pdel" aria-label="Remove plan">&times;</button>
+<input name=p_user_price type=number step=any min=0.01 placeholder="User price" required style="flex:1;min-width:110px"><input name=p_price type=number step=any min=0.01 placeholder="Reseller price" required style="flex:1;min-width:110px">
+<select name=p_mode style="width:100%"><option value=stock>Manual keys</option><option value=api>External API</option><option value=random>Auto-generate</option><option value=vsh>VIP Seller Hub</option><option value=tahir>Tahir API</option><option value=elite>Elite API</option></select>
+<input name=p_pid autocomplete=off style="display:none;width:100%"></div></template></div>
+<script>(function(){var box=document.getElementById('prows'),tpl=document.getElementById('ptpl');if(!box||!tpl)return;
+var L={vsh:['VIP Product ID','[A-Za-z0-9_\\-]{1,80}'],tahir:['Tahir Product ID','[0-9]{1,18}'],elite:['Elite Plan ID','[A-Za-z0-9_\\-]{4,80}']};
+function add(){var r=tpl.content.firstElementChild.cloneNode(true),m=r.querySelector('[name=p_mode]'),id=r.querySelector('[name=p_pid]');
+m.addEventListener('change',function(){var x=L[m.value];id.value='';id.style.display=x?'block':'none';id.required=!!x;if(x){id.placeholder=x[0];id.pattern=x[1]}else id.removeAttribute('pattern')});
+r.querySelector('.pdel').addEventListener('click',function(){if(box.children.length>1)r.remove()});box.appendChild(r)}
+document.getElementById('padd').addEventListener('click',add);add()})();</script>"""
+_pr, _n = re.subn(r"<div class=card><h3>Add Product</h3><form.*?</form></div>", lambda m: _card, _pr, count=1, flags=re.S)
+assert _n == 1
 T["admin_products.html"] = _pr
 
 ETABS = """<div class=card><h3>{{ic('code',20)}} Elite API</h3>

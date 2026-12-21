@@ -3680,12 +3680,69 @@ def admin_home():
     return render_template("admin_home.html", st=st, recent=recent, now=now, page="home")
 
 
+def link_check(src, pid):
+    """Hand-typed provider ID for key source elite / vsh / tahir. Returns an error text, or "" when fine."""
+    rx = {"elite": r"[A-Za-z0-9_\-]{4,80}", "vsh": r"[A-Za-z0-9_\-]{1,80}", "tahir": r"[0-9]{1,18}"}[src]
+    if re.fullmatch(rx, pid):
+        return ""
+    return {"elite": "Type the Elite Plan ID of this plan (letters, numbers and dashes only).",
+            "vsh": "Type the VIP Seller Hub Product ID of this plan.",
+            "tahir": "Type the Tahir Product ID of this plan (numbers only)."}[src]
+
+
+def link_plan(plid, src, pid):
+    """Connect one plan to a provider ID. VIP also needs the variant details + cost from the saved product list."""
+    meta, cost = "", None
+    if src == "vsh":
+        try:
+            for g in json.loads(get_setting("vsh_catalog") or "{}").get("products", []):
+                for v in g.get("plans", []):
+                    if str(v.get("plan_id")) == pid:
+                        meta = json.dumps(dict(balamod=bool(v.get("balamod")), mode=v.get("mode") or ""))
+                        cost = float(v.get("price") or 0)
+        except (ValueError, TypeError, AttributeError):
+            pass
+    old = q("SELECT prov_src,prov_pid FROM plans WHERE id=?", (plid,), one=True)
+    if old and old["prov_src"] == src and str(old["prov_pid"]) == pid:
+        return                                   # unchanged link: keep its saved details
+    q("UPDATE plans SET prov_src=?, prov_pid=?, prov_meta=?, cost=? WHERE id=?",
+      (src, pid, meta, cost or 0, plid), commit=True)
+
+
 @app.route("/admin/products", methods=["GET", "POST"])
 @admin_required
 def admin_products():
     if request.method == "POST":
         a = request.form.get("action")
-        if a == "product" and request.form.get("name", "").strip():
+        if a == "product_full":                       # name + all plans, one Save
+            f = request.form
+            nm = f.get("name", "").strip()[:80]
+            cols = [f.getlist(k) for k in ("p_days", "p_unit", "p_user_price", "p_price", "p_mode", "p_pid")]
+            rows_, bad = [], "" if nm and cols[0] and len({len(c) for c in cols}) == 1 else "Enter the product name and at least one plan."
+            for days_, unit, uprice_, price_, mode, pid_ in (zip(*cols) if not bad else []):
+                n, price, src = int(num(days_)), num(price_), ""
+                pid_ = re.sub(r"\s+", "", pid_)
+                if mode in ("elite", "vsh", "tahir"):
+                    bad = bad or link_check(mode, pid_)
+                    src, mode = mode, "provider"
+                elif mode not in ("stock", "api", "random"):
+                    mode = "stock"
+                if n < 1 or price <= 0:
+                    bad = bad or "Every plan needs a time and a reseller price."
+                hours = n if unit == "hours" else 0
+                days = max(-(-n // 24), 1) if hours else n
+                rows_.append((days, hours, price, num(uprice_) or auto_user_price(price), mode, src, pid_))
+            if bad:
+                flash(bad, "err")
+            else:
+                prid = q("INSERT INTO products(name,src_name,pos) VALUES(?,?,?)", (nm, nm, next_prod_pos()), commit=True)
+                for days, hours, price, uprice, mode, src, pid_ in rows_:
+                    plid = q("INSERT INTO plans(product_id,name,days,hours,price,user_price,mode) VALUES(?,?,?,?,?,?,?)",
+                             (prid, plan_label(days, hours), days, hours, price, uprice, mode), commit=True)
+                    if src:
+                        link_plan(plid, src, pid_)
+                flash("%s saved with %d plan(s)" % (nm, len(rows_)), "ok")
+        elif a == "product" and request.form.get("name", "").strip():
             nm = request.form["name"].strip()
             q("INSERT INTO products(name,src_name,pos) VALUES(?,?,?)", (nm, nm, next_prod_pos()), commit=True)
         elif a == "rename_product":
@@ -3716,9 +3773,18 @@ def admin_products():
                 days = max(-(-n // 24), 1) if hours else n
                 price = num(request.form.get("price"))
                 uprice = num(request.form.get("user_price")) or auto_user_price(price)
-                q("INSERT INTO plans(product_id,name,days,hours,price,user_price,mode) VALUES(?,?,?,?,?,?,?)",
-                  (int(request.form["product_id"]), plan_label(days, hours), days, hours,
-                   price, uprice, request.form.get("mode", "stock")), commit=True)
+                mode, src = request.form.get("mode", "stock"), ""
+                pid_ = re.sub(r"\s+", "", request.form.get("elite_pid", ""))
+                if mode in ("elite", "vsh", "tahir"):
+                    bad = link_check(mode, pid_)
+                    if bad:
+                        raise ValueError(bad)
+                    src, mode = mode, "provider"
+                plid = q("INSERT INTO plans(product_id,name,days,hours,price,user_price,mode) VALUES(?,?,?,?,?,?,?)",
+                         (int(request.form["product_id"]), plan_label(days, hours), days, hours,
+                          price, uprice, mode), commit=True)
+                if src:
+                    link_plan(plid, src, pid_)
             except Exception as e:
                 flash("Error: %s" % e, "err")
         elif a == "edit_plan":
@@ -3728,14 +3794,15 @@ def admin_products():
             plid = int(request.form["plan_id"])
             old = q("SELECT days,hours,name,prov_pid,prov_src FROM plans WHERE id=?", (plid,), one=True)
             mode = request.form.get("mode", "stock")
-            epid = ""
-            if mode == "elite":                      # key source "Elite API": the Elite Plan ID is typed by hand
+            epid, src = "", ""
+            if mode in ("elite", "vsh", "tahir"):    # the provider ID is typed by hand
                 epid = re.sub(r"\s+", "", request.form.get("elite_pid", ""))
-                if re.fullmatch(r"[A-Za-z0-9_\-]{4,80}", epid):
-                    mode = "provider"
-                else:
-                    flash("Type the Elite Plan ID of this plan (letters, numbers and dashes only).", "err")
+                bad = link_check(mode, epid)
+                if bad:
+                    flash(bad, "err")
                     mode = None
+                else:
+                    src, mode = mode, "provider"
             if mode is None:
                 pass
             elif old and mode == "provider" and not epid and (not old["prov_pid"] or old["prov_src"] not in ("tahir", "vsh", "lic", "elite")):
@@ -3747,8 +3814,8 @@ def admin_products():
                 uprice = num(request.form.get("user_price")) or auto_user_price(price)
                 q("UPDATE plans SET name=?, days=?, hours=?, price=?, user_price=?, mode=? WHERE id=?",
                   (name, days, hours, price, uprice, mode, plid), commit=True)
-                if epid:
-                    q("UPDATE plans SET prov_src='elite', prov_pid=?, prov_meta='' WHERE id=?", (epid, plid), commit=True)
+                if src:
+                    link_plan(plid, src, epid)
         elif a == "bulk_plans":                 # v18.8: every changed plan saved with ONE button
             try:
                 rows_ = json.loads(request.form.get("data") or "[]")
@@ -3765,13 +3832,13 @@ def admin_products():
                     if not old:
                         continue
                     mode = it.get("mode") or old["mode"] or "stock"
-                    epid = ""
-                    if mode == "elite":
+                    epid, src = "", ""
+                    if mode in ("elite", "vsh", "tahir"):
                         epid = re.sub(r"\s+", "", str(it.get("elite_pid") or ""))
-                        if not re.fullmatch(r"[A-Za-z0-9_\-]{4,80}", epid):
+                        if link_check(mode, epid):
                             n_bad += 1
                             continue
-                        mode = "provider"
+                        src, mode = mode, "provider"
                     if mode not in ("stock", "api", "random", "provider"):
                         mode = old["mode"] or "stock"
                     if mode == "provider" and not epid and (not old["prov_pid"] or old["prov_src"] not in ("tahir", "vsh", "lic", "elite")):
@@ -3783,8 +3850,8 @@ def admin_products():
                     uprice = num(it.get("user_price")) or auto_user_price(price)
                     q("UPDATE plans SET name=?, days=?, hours=?, price=?, user_price=?, mode=? WHERE id=?",
                       (name, days, hours, price, uprice, mode, plid), commit=True)
-                    if epid:
-                        q("UPDATE plans SET prov_src='elite', prov_pid=?, prov_meta='' WHERE id=?", (epid, plid), commit=True)
+                    if src:
+                        link_plan(plid, src, epid)
                     n_ok += 1
                 except (TypeError, ValueError, AttributeError):
                     n_bad += 1
@@ -4068,7 +4135,7 @@ def render_accounts(kind):
              "WHERE %s AND %s ORDER BY r.id DESC LIMIT 500" % (roles, cond), args)
     c = q("SELECT SUM(deleted=0 AND active=1) a, SUM(deleted=0 AND active=0) b, SUM(deleted=1) d FROM resellers r WHERE %s" % roles, one=True)
     cnt = dict(active=c["a"] or 0, banned=c["b"] or 0, deleted=c["d"] or 0)
-    return render_template("admin_accounts.html", kind=kind, rows=rows, st=st, sq=sq, cnt=cnt, seen=seen_unlinked(),
+    return render_template("admin_accounts.html", pro_day=get_setting("pro_add_day", "1"), pro_hour=get_setting("pro_add_hour", "0"), kind=kind, rows=rows, st=st, sq=sq, cnt=cnt, seen=seen_unlinked(),
                            base="/admin/users" if kind == "user" else "/admin/resellers",
                            page="users" if kind == "user" else "resellers")
 
@@ -4109,6 +4176,12 @@ def admin_account_action(rid, act):
     elif act == "delete":
         q("UPDATE resellers SET deleted=1, deleted_at=? WHERE id=?", (int(time.time()), rid), commit=True)
         flash("%s moved to Deleted. You can restore it any time." % r["username"], "ok")
+    elif act in ("pro", "unpro"):
+        if r["deleted"] or r["role"] == "user" or int(r["parent_id"] or 0):
+            flash("Only a main reseller can be a Pro Reseller", "err")
+        else:
+            q("UPDATE resellers SET role=?, otp_on=1 WHERE id=?", ("pro" if act == "pro" else "reseller", rid), commit=True)
+            flash("%s is %s" % (r["username"], "now a PRO Reseller" if act == "pro" else "a normal Reseller again"), "ok")
     elif act == "restore":
         q("UPDATE resellers SET deleted=0, deleted_at=0 WHERE id=?", (rid,), commit=True)
         flash("%s restored" % r["username"], "ok")
@@ -6792,6 +6865,10 @@ adminai.setup(app, q=q, db=db, get_setting=get_setting, set_setting=set_setting,
               admin_name=ADMIN_USER, adminplus=adminplus, credit_topup=credit_topup, run_backup=run_auto_backup, clean_name=clean_site_name, tz_offset=TZ_OFFSET)
 TEMPLATES["abase.html"] = TEMPLATES["abase.html"].replace('<a href="/admin/vsh"',
     '<a href="/admin/ai-log" class="{{\'on\' if page==\'ailog\'}}">Admin AI</a><a href="/admin/vsh"', 1)
+
+import adminmenu
+adminmenu.organize(TEMPLATES)          # last, so every link added above is included
+
 
 if __name__ == "__main__":
     app.run(host="0.0.0.0", port=int(os.environ.get("PORT", 5000)))

@@ -49,15 +49,11 @@ document.addEventListener('visibilitychange',function(){b(document.hidden)});
 addEventListener('keyup',function(e){if(e.key==='PrintScreen'){b(1);setTimeout(function(){b(0)},2000)}});
 ['contextmenu','copy','cut','dragstart'].forEach(function(n){document.addEventListener(n,function(e){e.preventDefault()})})})();</script>"""
 
-PAGE = """{% extends 'abase.html' %}{% block c %}<h2>Maintenance &amp; Pro Reseller</h2>
+PAGE = """{% extends 'abase.html' %}{% block c %}<h2>Maintenance</h2>
 {% for c,m in get_flashed_messages(with_categories=true) %}<p><b>{{m}}</b></p>{% endfor %}
 <div class=card><h3>Maintenance mode: {{'ON' if on else 'OFF'}}</h3><form method=post><input type=hidden name=a value=maint>
 <input name=msg value="{{msg}}" placeholder="Message shown to visitors" style="width:100%">
 <p><button name=on value=1>Turn ON</button> <button name=on value=0 class=g>Turn OFF</button></p></form></div>
-<div class=card><h3>Pro price (added on provider cost, Rs)</h3><form method=post class=row><input type=hidden name=a value=price>
-<label>Day plans <input name=day type=number step=any min=0 value="{{day}}" style="width:90px"></label>
-<label>Hour plans <input name=hour type=number step=any min=0 value="{{hour}}" style="width:90px"></label><button>Save</button></form>
-{% if nocost %}<p class=hint>{{nocost}} plan(s) have no provider cost, so Pro accounts pay the normal reseller price on them.</p>{% endif %}</div>
 <div class=card><h3>Dollar rate (Rs for 1 USD)</h3><form method=post class=row><input type=hidden name=a value=rate>
 <label>Tahir <input name=tahir type=number step=any min=0.01 value="{{rt}}" style="width:90px"></label>
 <label>VIP Seller Hub <input name=vsh type=number step=any min=0.01 value="{{rv}}" style="width:90px"></label>
@@ -65,10 +61,7 @@ PAGE = """{% extends 'abase.html' %}{% block c %}<h2>Maintenance &amp; Pro Resel
 <p class=hint>If VIP Seller Hub already sends prices in Rs, keep its value 1.</p></div>
 <div class=card><h3>API low balance alert (Rs)</h3><form method=post class=row><input type=hidden name=a value=wallet>
 <input name=limit type=number step=any min=0 value="{{limit}}" style="width:120px"><button>Save</button></form></div>
-<div class="card tw"><h3>Accounts</h3><table><tr><th>Username</th><th>Type</th><th></th></tr>
-{% for r in rows %}<tr><td>{{r.username}}</td><td>{{ {'pro':'PRO RESELLER','user':'User'}.get(r.role,'Reseller') }}</td><td>
-<form method=post><input type=hidden name=a value=role><input type=hidden name=id value="{{r.id}}">
-{% if r.role=='pro' %}<button name=role value=reseller class=g>Remove Pro</button>{% else %}<button name=role value=pro>Make Pro</button>{% endif %}</form></td></tr>{% endfor %}</table></div>{% endblock %}"""
+{% endblock %}"""
 
 
 _bal_lock = threading.Lock()
@@ -172,9 +165,9 @@ def setup(app, q, get_setting, set_setting, admin_required, api_enabled, status,
             elif f.get("a") == "role" and f.get("role") in ("pro", "reseller"):
                 q("UPDATE resellers SET role=?, otp_on=1 WHERE id=? AND deleted=0", (f["role"], f.get("id")), commit=True)
             flash("Saved", "ok")
-            return redirect("/admin/pro")
+            return redirect("/admin/resellers" if f.get("a") == "price" else "/admin/pro")
         return render_template_string(
-            PAGE, page="pro", title="Pro Reseller", on=maint_on(), msg=get_setting("maint_msg", ""),
+            PAGE, page="pro", title="Maintenance", on=maint_on(), msg=get_setting("maint_msg", ""),
             day=get_setting("pro_add_day", "1"), hour=get_setting("pro_add_hour", "0"),
             rt="%g" % H["rates"]["tahir"](), rv="%g" % H["rates"]["vsh"](), rl="%g" % H["rates"]["lic"](),
             limit=get_setting("low_wallet_limit", "100"),

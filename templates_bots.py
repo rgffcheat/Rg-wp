@@ -9,6 +9,16 @@ _CSS = """<style>
 .bmp a.pc{display:block;text-align:center;padding:18px 10px;border-radius:16px;border:1px solid var(--bd);background:rgba(139,92,246,.08);text-decoration:none;color:inherit;transition:.15s}
 .bmp a.pc:hover{border-color:var(--ac);box-shadow:var(--gl);transform:translateY(-2px)}
 .bmp .d{font-size:22px;font-weight:800}.bmp .p{font-size:17px;margin-top:6px;color:var(--ac2);font-weight:700}.bmp .s{font-size:12px;color:var(--mu);margin-top:6px}
+.pg{display:grid;grid-template-columns:repeat(auto-fill,minmax(140px,1fr));gap:12px;margin-top:14px}
+.pg a{position:relative;overflow:hidden;display:flex;flex-direction:column;align-items:center;gap:6px;padding:22px 10px 12px;border-radius:20px;border:1px solid var(--bd);
+background:linear-gradient(160deg,rgba(139,92,246,.18),rgba(34,211,238,.05));color:inherit;text-decoration:none;transition:.18s;box-shadow:0 8px 22px rgba(0,0,0,.18)}
+.pg a::before{content:'';position:absolute;top:0;left:0;right:0;height:4px;background:linear-gradient(90deg,var(--ac),var(--ac2))}
+.pg a:hover{transform:translateY(-3px);border-color:var(--ac)}.pg a.best{border:2px solid #f59e0b}
+.pg em{font-style:normal;font-size:10px;font-weight:800;letter-spacing:.08em;background:#f59e0b;color:#111;border-radius:99px;padding:3px 9px}
+.pg .d{font-size:13px;font-weight:700;text-transform:uppercase;letter-spacing:.08em;color:var(--mu)}.pg .p{font-size:27px;font-weight:900}.pg .s{font-size:12px;color:var(--mu)}
+.pg .go{width:100%;text-align:center;margin-top:6px;padding:9px;border-radius:12px;font-weight:800;font-size:13px;color:#fff;background:linear-gradient(135deg,var(--ac),var(--ac2))}
+.bact{display:flex;gap:8px;flex-wrap:wrap;margin-top:12px}.bact form{flex:1;min-width:120px}.bact button{width:100%;min-height:44px}
+.bed>summary{cursor:pointer;list-style:none;text-align:center;margin-top:10px;padding:12px;border-radius:12px;border:1px solid var(--ac);font-weight:800}
 .bmo{display:inline-flex;align-items:center;justify-content:center;gap:10px;width:100%;padding:15px;border-radius:14px;font-size:16px;font-weight:800;text-decoration:none;
 background:linear-gradient(135deg,var(--ac),var(--ac2));color:#fff!important;margin-top:14px;letter-spacing:.04em}
 .bmk{background:rgba(0,0,0,.25);border:1px dashed var(--bd);border-radius:12px;padding:10px 12px;margin-top:10px;word-break:break-all;font-size:13px}
@@ -46,13 +56,12 @@ RESELLER_PAGE = r"""{% extends 'rbase.html' %}{% block c %}""" + _CSS + r"""
 <div><span>Panel username</span><code>{{b.panel_user}}</code></div>
 <div><span>Panel password</span><span><code class=pw data-v="{{e.get('panel_pass','')}}">••••••••</code> <a href="#" onclick="var c=this.parentNode.querySelector('.pw');if(c.textContent.indexOf('•')===0){c.textContent=c.dataset.v;this.textContent='hide'}else{c.textContent='••••••••';this.textContent='show'}return false">show</a></span></div>
 </div>
-<div class=row style="margin-top:12px;gap:8px;flex-wrap:wrap">
+<div class=bact>
 {% if s!='expired' %}{% if s=='stopped' %}<form method=post action="/bot-make/{{b.instance_id}}/start"><button class=g>{{ic('check',16)}} Start bot</button></form>
 {% else %}<form method=post action="/bot-make/{{b.instance_id}}/stop" onsubmit="return confirm('Stop your bot? Customers cannot use it until you start it again.')"><button class=r>Stop bot</button></form>
-<form method=post action="/bot-make/{{b.instance_id}}/restart"><button class=o>Restart</button></form>{% endif %}{% endif %}</div>
-{% if plans %}<div style="margin-top:12px"><div class=mu style="margin-bottom:6px"><b>Renew</b> - the days are added to your bot{% if s!='expired' %} after the current end date{% endif %}:</div>
-<div class=bmp style="margin-top:0">{% for p in plans %}<a class=pc href="/bot-make/{{b.instance_id}}/renew/{{p.id}}" style="padding:12px 8px"><div class=d style="font-size:17px">+{{p.days|daystxt}}</div><div class=p style="font-size:15px">{{p.price|cur}}</div></a>{% endfor %}</div></div>{% endif %}
-<details style="margin-top:10px"><summary style="cursor:pointer;color:var(--ac2);font-weight:700">Edit shop name / chat ID / login</summary>
+<form method=post action="/bot-make/{{b.instance_id}}/restart"><button class=o>Restart</button></form>{% endif %}{% endif %}
+<form method=post action="/bot-make/{{b.instance_id}}/delete" onsubmit="return confirm('DELETE this bot? All its data is removed forever and no money is refunded.')"><button class=r>Delete bot</button></form></div>
+<details class=bed><summary>Edit name / username / password</summary>
 <form method=post action="/bot-make/{{b.instance_id}}/settings" class=bmf>
 <label>Shop name</label><input name=name maxlength=40 required value="{{b.bot_name}}" autocomplete=off>
 <label>Telegram chat ID (admin)</label><input name=chat_id required inputmode=numeric pattern="[0-9]{5,15}" value="{{b.admin_id}}" autocomplete=off>
@@ -60,6 +69,9 @@ RESELLER_PAGE = r"""{% extends 'rbase.html' %}{% block c %}""" + _CSS + r"""
 <label>New panel password <span class=mu>(leave empty to keep the old one)</span></label><input name=panel_pass type=password minlength=6 maxlength=64 autocomplete=new-password>
 <button class=genb style="margin-top:14px">SAVE &amp; APPLY</button></form>
 <div class=mu style="margin-top:6px">The bot restarts for a few seconds so the new name shows everywhere.</div></details>
+{% if plans %}<div style="margin-top:12px"><div class=mu style="margin-bottom:6px"><b>Renew</b> - the days are added to your bot{% if s!='expired' %} after the current end date{% endif %}:</div>
+<div class=pg style="margin-top:0">{% for p in plans %}<a href="/bot-make/{{b.instance_id}}/renew/{{p.id}}"><span class=d>+{{p.days|daystxt}}</span><span class=p>{{p.price|cur}}</span><span class=go>Renew</span></a>{% endfor %}</div></div>{% endif %}
+
 {% if s!='expired' %}<div class=bmn><b>Next step:</b> open the panel, log in with the username and password above, go to <b>Bot Token</b> in the menu and paste the token you got from <b>@BotFather</b>. Your bot starts working at once.</div>{% endif %}
 {% if s in ('starting','down','gaveup') %}<script>setTimeout(function(){(window.rgReload?rgReload():location.reload())},6000)</script>{% endif %}
 </div>
@@ -70,7 +82,8 @@ RESELLER_PAGE = r"""{% extends 'rbase.html' %}{% block c %}""" + _CSS + r"""
 {% if full %}<div class=hint>Bot creation is full right now. Please contact the admin.</div>
 {% elif not plans %}<div class=hint>No bot plan is available yet. Please contact the admin.</div>
 {% else %}<div class=mu>Choose a plan. The price is taken from your wallet only after you press <b>Confirm</b> on the next page.</div>
-<div class=bmp>{% for p in plans %}<a class=pc href="/bot-make/buy/{{p.id}}"><div class=d>{{p.days|daystxt}}</div><div class=p>{{p.price|cur}}</div><div class=s>Tap to buy</div></a>{% endfor %}</div>
+{% set low = namespace(v=None) %}{% for p in plans %}{% if low.v is none or p.price/p.days < low.v %}{% set low.v = p.price/p.days %}{% endif %}{% endfor %}
+<div class=pg>{% for p in plans %}{% set top = plans|length > 1 and p.price/p.days == low.v %}<a href="/bot-make/buy/{{p.id}}" class="{{'best' if top}}">{% if top %}<em>BEST VALUE</em>{% endif %}<span class=d>{{p.days|daystxt}}</span><span class=p>{{p.price|cur}}</span><span class=s>{{(p.price/p.days)|cur}} per day</span><span class=go>Buy now</span></a>{% endfor %}</div>
 {% endif %}</div>
 {% endblock %}"""
 
