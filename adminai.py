@@ -671,7 +671,7 @@ def setup(app, *, q, db, get_setting, set_setting, admin_required, esc, brand, n
         elif act == "restore":
             q("UPDATE resellers SET deleted=0, deleted_at=0 WHERE id=?", (r["id"],), commit=True)
         elif act == "make_reseller":
-            q("UPDATE resellers SET role='reseller', otp_on=1 WHERE id=?", (r["id"],), commit=True)
+            q("UPDATE resellers SET role='reseller', otp_on=1, bulk_up=0 WHERE id=?", (r["id"],), commit=True)
             set_setting("upg_%d" % r["id"], "1")
         elif act == "remove_reseller":
             q("UPDATE resellers SET role='user', otp_on=0 WHERE id=?", (r["id"],), commit=True)

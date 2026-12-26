@@ -47,42 +47,46 @@ def _q(*a, **kw):
 
 
 # ------------------------------------------------------------------ settings
-METHODS = ("fampay", "paytm")
-NAMES = {"fampay": "FamPay", "paytm": "Paytm"}
+# ps_on = the methods that are ON, comma separated ("paytm,phonepe"). Old sites only have ps_active: still works.
+METHODS = ("paytm", "phonepe", "fampay")
+NAMES = {"paytm": "Paytm", "phonepe": "PhonePe", "fampay": "FamPay"}
 
 
-def ready(m):
-    """are the details of this method complete?"""
-    if m == "paytm":                                     # Paytm through your gateway (URL + API token)
+def selected():
+    """methods the admin switched ON (complete or not)"""
+    raw = (_g("ps_on") or _g("ps_active")).replace("gateway", "paytm").split(",")
+    return [m for m in METHODS if m in raw]
+
+
+def _ready(m):
+    if m in ("paytm", "phonepe"):                       # both work through your gateway (URL + API token)
         return bool(_gw_base() and _g("ps_gw_token"))
-    if m == "fampay":
-        return bool(GMAIL_RE.match(_g("ps_fp_gmail")) and len(_pw()) == 16 and UPI_RE.match(_g("ps_fp_upi")))
-    return False
+    return bool(GMAIL_RE.match(_g("ps_fp_gmail")) and len(_pw()) == 16 and UPI_RE.match(_g("ps_fp_upi")))
 
 
-def is_on(m):
-    """ON / OFF switch of one method. Never saved yet (old setup): ON unless the whole system was OFF."""
-    v = _g("ps_on_" + m)
-    if v:
-        return v == "1"
-    return _g("ps_active") in ("paytm", "gateway", "fampay")
-
-
-def methods():
-    """every method the customer can choose right now"""
-    return [m for m in METHODS if is_on(m) and ready(m)]
+def enabled():
+    """ON and details complete: the customer chooses one of these"""
+    return [m for m in selected() if _ready(m)]
 
 
 def active():
-    """the default method ('' if none): the old ps_active one if it still works, else the first ON one"""
-    ms = methods()
-    a = _g("ps_active")
-    a = "paytm" if a == "gateway" else a
-    return a if a in ms else (ms[0] if ms else "")
+    return (enabled() or [""])[0]
 
 
 def configured():
-    return bool(active())
+    return bool(enabled())
+
+
+def gateway_has(m):
+    """(True, '') if this method is set up and enabled on the gateway site"""
+    try:
+        gws = _gw_call("GET", "/api/v1/gateways")
+    except Exception as e:
+        return False, str(e)[:160]
+    me = {x.get("gateway"): x for x in (gws.get("gateways") or []) if isinstance(x, dict)}.get(m)
+    if not me or not me.get("enabled"):
+        return False, "%s is not set up / not enabled on your gateway site (Gateways -> %s -> save -> Enable)." % (NAMES[m], NAMES[m])
+    return True, ""
 
 
 def _pw():
@@ -108,9 +112,13 @@ def shop():
 
 
 def status_line():
-    ms = methods()
-    errs = [STATE["pt_err" if m == "paytm" else "fp_err"] for m in ms]
-    return " + ".join(ms), " | ".join(e for e in errs if e)
+    on = enabled()
+    errs = []
+    if "paytm" in on or "phonepe" in on:
+        errs.append(STATE["pt_err"])
+    if "fampay" in on:
+        errs.append(STATE["fp_err"])
+    return " + ".join(NAMES[m] for m in on), " ".join(e for e in errs if e)
 
 
 # ------------------------------------------------------------------ PAYTM through YOUR payment gateway (Server URL + API token)
@@ -156,15 +164,15 @@ def _gw_call(method, path, body=None, timeout=(6, 20)):
     return j
 
 
-def _pt_create(order_id, amount):
+def _pt_create(order_id, amount, gw="paytm"):
     """-> (gateway pay id, upi uri, pay_amount, payment_url)"""
     amt = round(float(amount), 2)
-    j = _gw_call("POST", "/api/v1/payment/create", {"amount": amt, "order_id": order_id, "gateway": "paytm"})
+    j = _gw_call("POST", "/api/v1/payment/create", {"amount": amt, "order_id": order_id, "gateway": gw})
     if not j.get("success"):
         raise RuntimeError(str(j.get("error") or "gateway refused")[:120])
     uri, purl = j.get("upi_uri") or "", j.get("payment_url") or ""
     if not uri and not purl:
-        raise RuntimeError("Gateway sent no QR / payment link - is Paytm set up and enabled on the gateway site?")
+        raise RuntimeError("Gateway sent no QR / payment link - is %s set up and enabled on the gateway site?" % NAMES[gw])
     return str(j.get("pay_id") or order_id), uri, round(float(j.get("amount") or amt), 2), purl
 
 
@@ -385,13 +393,13 @@ def provider():
 
 def create(order_id, amount, method=""):
     """Returns dict(ref, pay_uri, qr_url, app_pay, checkout, exp, pay_amount). Raises ValueError with a readable message."""
-    a = method or active()
-    if a not in methods():
+    a = method if method in enabled() else active()
+    if not a:
         raise ValueError("Payment System is not set up (Admin > Gateway).")
     now = int(time.time())
     exp = now + minutes() * 60
-    if a == "paytm":
-        pid, uri, pay_amt, purl = _pt_create(order_id, amount)
+    if a in ("paytm", "phonepe"):
+        pid, uri, pay_amt, purl = _pt_create(order_id, amount, a)
         _q("UPDATE topups SET pay_amount=? WHERE order_id=?", (pay_amt, order_id), commit=True)
         return dict(ref=pid, pay_uri=uri, qr_url="", app_pay=1 if uri else 0, checkout="" if uri else purl, exp=exp, pay_amount=pay_amt)
     with _alloc_lock:
@@ -407,13 +415,8 @@ def create(order_id, amount, method=""):
 
 def check(t):
     """t = topups row. Returns {'utr','amount'} ONLY when the money really arrived (exact amount), else None. Never raises."""
-    try:
-        a = active()
-        if a == "paytm" and t["provider"] == "paytm":
-            return _pt_check(t)
-        if a == "fampay" and t["provider"] == "fampay":
-            return _fp_check(t)
-        if t["provider"] == "paytm" and _gw_base() and _g("ps_gw_token"):          # QR made earlier, account switched meanwhile: still check it
+    try:                                                # by the method the QR was made with, even if switched off later
+        if t["provider"] in ("paytm", "phonepe") and _ready("paytm"):
             return _pt_check(t)
         if t["provider"] == "fampay" and GMAIL_RE.match(_g("ps_fp_gmail")) and len(_pw()) == 16:
             return _fp_check(t)
@@ -422,28 +425,31 @@ def check(t):
     return None
 
 
-def connect_test(method=""):
-    """'Save & Connect' button. Returns (ok, message, uri_for_test_qr)."""
-    a = method or _g("ps_active")
-    if a in ("paytm", "gateway"):
+def connect_test():
+    """'Save & Connect': tests every method that is ON. Returns (ok, message, uri_for_test_qr)."""
+    sel = selected()
+    if not sel:
+        return False, "Switch on Paytm, PhonePe or FamPay first.", ""
+    res = [(m,) + _test_one(m) for m in sel]
+    ok = all(r[1] for r in res)
+    uri = next((r[3] for r in res if r[1] and r[3]), "")
+    return ok, " | ".join("%s: %s" % (NAMES[r[0]], r[2]) for r in res), uri
+
+
+def _test_one(a):
+    if a in ("paytm", "phonepe"):
         if not _gw_base():
             return False, "Enter the Gateway URL (for example http://paygatway.shop).", ""
         if not _g("ps_gw_token"):
             return False, "Paste the API token (gateway site -> API Keys).", ""
+        good, why = gateway_has(a)
+        if not good:
+            return False, why, ""
         try:
-            acc = _gw_call("GET", "/api/v1/account")
-            gws = _gw_call("GET", "/api/v1/gateways")
+            _p, uri, _a, purl = _pt_create("TEST" + "".join(random.choice("0123456789") for _ in range(8)), 1, a)
         except Exception as e:
             return False, str(e)[:200], ""
-        me = {x.get("gateway"): x for x in (gws.get("gateways") or []) if isinstance(x, dict)}.get("paytm")
-        if not me or not me.get("enabled"):
-            return False, ("Gateway reached (account %s) but Paytm is not set up / not enabled on it. "
-                           "Open the gateway site -> Gateways -> Paytm -> save -> Enable.") % acc.get("username", "?"), ""
-        try:
-            _p, uri, _a, purl = _pt_create("TEST" + "".join(random.choice("0123456789") for _ in range(8)), 1)
-        except Exception as e:
-            return False, str(e)[:200], ""
-        return True, "Gateway connected - account %s - Paytm is ON. Scan the Rs 1 test QR to confirm (never credited)." % acc.get("username", "?"), uri or purl
+        return True, "connected. Scan the Rs 1 test QR to confirm (never credited).", uri or purl
     if a == "fampay":
         if not GMAIL_RE.match(_g("ps_fp_gmail")):
             return False, "FamPay: enter your Gmail.", ""
@@ -464,4 +470,4 @@ def connect_test(method=""):
         _fails.update(n=0, until=0.0)
         uri = f"upi://pay?pa={quote(_g('ps_fp_upi'))}&pn={quote(shop())}&am=1.00&cu=INR&tn=TEST"
         return True, f"FamPay connected · Gmail OK · UPI {_g('ps_fp_upi')}", uri
-    return False, "Choose Paytm or FamPay as ON first.", ""
+    return False, "Unknown method.", ""

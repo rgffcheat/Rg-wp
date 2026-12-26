@@ -219,7 +219,7 @@ PRICE_HTML = """{% extends 'abase.html' %}{% block c %}<h2>{{ic('wallet',24)}} P
 
 DEV_HTML = """{% extends 'abase.html' %}{% block c %}<h2>{{ic('phone',24)}} Admin Devices</h2>
 <div class=card><p class=mu>Every browser that logged in to the admin panel. <b>Remove</b> logs that device out immediately and it can only come back after you approve it again in Telegram. <b>Block</b> stops it for good.</p>
-<div class=tw><table><tr><th>Device</th><th>Status</th><th>Logged in</th><th></th></tr>
+<div class=tw><table class=devt><tr><th>Device</th><th>Status</th><th>Logged in</th><th></th></tr>
 {% for d in rows %}<tr><td><b>{{d.label or 'Unknown'}}</b>{% if d.dev_id==me %} <span class=\"pill p\">This device</span>{% endif %}<div class=mu>{{d.ip}}</div></td>
 <td>{% if d.status=='approved' %}<span class=\"pill a\">Approved</span>{% elif d.status=='pending' %}<span class=\"pill c\">Waiting</span>{% else %}<span class=\"pill e\">Blocked</span>{% endif %}</td>
 <td>{% if d.last_login %}{{d.last_login|dt}}<div class=mu>{{d.logins or 1}} login(s) &middot; first {{(d.first_login or d.created)|dt}}</div>{% else %}<span class=mu>never logged in</span><div class=mu>asked {{d.created|dt}}</div>{% endif %}

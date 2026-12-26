@@ -25,7 +25,13 @@ def maint_page():
 
 
 def pro_price(pl):
-    """Provider cost + Rs 1 (day plans) or + Rs 0 (hour plans). No known cost -> normal reseller price."""
+    """Your own Pro price (Admin > Pro & Channel) if set, else: provider cost + Rs 1 (day plans) or + Rs 0 (hour plans). No known cost -> normal reseller price."""
+    try:
+        own = float(pl["pro_price"] or 0)
+    except (KeyError, IndexError, TypeError, ValueError):
+        own = 0
+    if own > 0:
+        return own
     try:
         cost, hours = float(pl["cost"] or 0), int(pl["hours"] or 0)
     except (KeyError, IndexError, TypeError, ValueError):
