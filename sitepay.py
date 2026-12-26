@@ -47,14 +47,38 @@ def _q(*a, **kw):
 
 
 # ------------------------------------------------------------------ settings
+METHODS = ("fampay", "paytm")
+NAMES = {"fampay": "FamPay", "paytm": "Paytm"}
+
+
+def ready(m):
+    """are the details of this method complete?"""
+    if m == "paytm":                                     # Paytm through your gateway (URL + API token)
+        return bool(_gw_base() and _g("ps_gw_token"))
+    if m == "fampay":
+        return bool(GMAIL_RE.match(_g("ps_fp_gmail")) and len(_pw()) == 16 and UPI_RE.match(_g("ps_fp_upi")))
+    return False
+
+
+def is_on(m):
+    """ON / OFF switch of one method. Never saved yet (old setup): ON unless the whole system was OFF."""
+    v = _g("ps_on_" + m)
+    if v:
+        return v == "1"
+    return _g("ps_active") in ("paytm", "gateway", "fampay")
+
+
+def methods():
+    """every method the customer can choose right now"""
+    return [m for m in METHODS if is_on(m) and ready(m)]
+
+
 def active():
-    """'paytm' | 'fampay' | '' - the ON one, only if its details are complete"""
+    """the default method ('' if none): the old ps_active one if it still works, else the first ON one"""
+    ms = methods()
     a = _g("ps_active")
-    if a in ("paytm", "gateway") and _gw_base() and _g("ps_gw_token"):
-        return "paytm"                                  # "paytm" = Paytm through your gateway (URL + API token)
-    if a == "fampay" and GMAIL_RE.match(_g("ps_fp_gmail")) and len(_pw()) == 16 and UPI_RE.match(_g("ps_fp_upi")):
-        return "fampay"
-    return ""
+    a = "paytm" if a == "gateway" else a
+    return a if a in ms else (ms[0] if ms else "")
 
 
 def configured():
@@ -84,9 +108,9 @@ def shop():
 
 
 def status_line():
-    a = active()
-    err = STATE["pt_err"] if a == "paytm" else (STATE["fp_err"] if a == "fampay" else "")
-    return a, err
+    ms = methods()
+    errs = [STATE["pt_err" if m == "paytm" else "fp_err"] for m in ms]
+    return " + ".join(ms), " | ".join(e for e in errs if e)
 
 
 # ------------------------------------------------------------------ PAYTM through YOUR payment gateway (Server URL + API token)
@@ -359,10 +383,10 @@ def provider():
     return active()
 
 
-def create(order_id, amount):
+def create(order_id, amount, method=""):
     """Returns dict(ref, pay_uri, qr_url, app_pay, checkout, exp, pay_amount). Raises ValueError with a readable message."""
-    a = active()
-    if not a:
+    a = method or active()
+    if a not in methods():
         raise ValueError("Payment System is not set up (Admin > Gateway).")
     now = int(time.time())
     exp = now + minutes() * 60
@@ -398,9 +422,9 @@ def check(t):
     return None
 
 
-def connect_test():
+def connect_test(method=""):
     """'Save & Connect' button. Returns (ok, message, uri_for_test_qr)."""
-    a = _g("ps_active")
+    a = method or _g("ps_active")
     if a in ("paytm", "gateway"):
         if not _gw_base():
             return False, "Enter the Gateway URL (for example http://paygatway.shop).", ""

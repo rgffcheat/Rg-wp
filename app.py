@@ -16,7 +16,6 @@ os.makedirs(MUSIC_DIR, exist_ok=True)
 DB = os.path.join(DATA_DIR, "panel.db")
 ADMIN_USER = "ROHIT"  # fixed on purpose (env vars ignored) - change later
 ADMIN_PASS = "909090"
-CODE_ADMIN_USER = ADMIN_USER  # fallback when no username is saved in the database
 TZ_OFFSET = int(os.environ.get("TZ_OFFSET_MIN", "330")) * 60  # default IST
 MAX_MUSIC = 20
 
@@ -2024,12 +2023,6 @@ def admin_pw_ok(pw):
     return same(pw, ADMIN_PASS)
 
 
-def load_admin_user():
-    """Re-read the admin username from the database (at startup and after a backup restore)."""
-    global ADMIN_USER
-    ADMIN_USER = get_setting("admin_user") or CODE_ADMIN_USER
-
-
 def claim_admin(chat_id, secret):
     """Bot command '/admin <admin password>' makes that Telegram chat the admin (device requests go there)."""
     now = time.time()
@@ -3356,7 +3349,7 @@ def wallet():
 
 def start_payment(rid, amt, purpose, method=""):
     """Create a payment on the ON account (Paytm or FamPay, built in) and save it. Returns topup id. Raises on error."""
-    now, prov = int(time.time()), ("binance" if method == "binance" else gw_active())
+    now, prov = int(time.time()), (method if method == "binance" or method in sitepay.methods() else gw_active())
     ex = q("SELECT id FROM topups WHERE reseller_id=? AND amount=? AND purpose=? AND provider=? AND status='pending' AND deadline>? "
            "ORDER BY id DESC", (rid, amt, purpose, prov, now), one=True)
     if ex:
@@ -3384,7 +3377,7 @@ def start_payment(rid, amt, purpose, method=""):
         tid = q("INSERT INTO topups(reseller_id,amount,order_id,qr_url,upi_id,status,created,expires,deadline,provider,purpose) "
                 "VALUES(?,?,?,?,?,?,?,?,?,?,?)", (rid, amt, oid, "", "", "pending", now, now + mins * 60, now + mins * 60, prov, purpose), commit=True)
         try:
-            d = sitepay.create(oid, amt)
+            d = sitepay.create(oid, amt, prov)
         except Exception:
             q("DELETE FROM topups WHERE id=?", (tid,), commit=True)
             raise
@@ -3395,6 +3388,16 @@ def start_payment(rid, amt, purpose, method=""):
 
 
 CUSTOM_MAX = 100000
+
+
+def choose_method(amt):
+    """Both FamPay and Paytm ON and nothing chosen yet -> the 'choose QR' page, else None."""
+    ms = sitepay.methods()
+    if len(ms) < 2 or request.form.get("method") in ms:
+        return None
+    keep = [(k, v) for k, v in request.form.items() if k != "method"]
+    return render_template("choose_pay.html", r=request.r, amt=amt, keep=keep, action=request.path,
+                           methods=[(m, sitepay.NAMES[m]) for m in ms], page="wallet")
 
 
 def custom_min():
@@ -3412,8 +3415,12 @@ def wallet_create():
     elif amt not in wallet_amounts():
         flash("Please choose one of the listed amounts", "err")
         return redirect("/wallet")
+    if request.form.get("method") != "binance":
+        page = choose_method(amt)
+        if page:
+            return page
     try:
-        tid = start_payment(request.r["id"], amt, "wallet", "binance" if request.form.get("method") == "binance" else "")
+        tid = start_payment(request.r["id"], amt, "wallet", request.form.get("method", ""))
     except Exception as e:
         flash("Could not create the QR: %s" % e, "err")
         return redirect("/wallet")
@@ -3435,8 +3442,11 @@ def upgrade():
         if price <= 0 or not gw_is_ready():
             flash("Full Reseller Upgrade is not available right now.", "err")
             return redirect("/upgrade")
+        page = choose_method(price)
+        if page:
+            return page
         try:
-            tid = start_payment(r["id"], price, "upgrade")
+            tid = start_payment(r["id"], price, "upgrade", request.form.get("method", ""))
         except Exception as e:
             flash("Could not create the QR: %s" % e, "err")
             return redirect("/upgrade")
@@ -3457,8 +3467,25 @@ def wallet_pay(tid):
             print("[qr] %s" % e)
     pay_uri = t["pay_uri"] if (t["pay_uri"] or "").lower().startswith("upi:") and t["app_pay"] else ""
     chk = t["checkout_url"] if (t["checkout_url"] or "").startswith("https://") else ""
-    return render_template("wallet_pay.html", r=r, t=t, left=max(int(t["deadline"] - time.time()), 0), qr_svg=svg,
+    others = [(m, sitepay.NAMES[m]) for m in sitepay.methods() if m != t["provider"]] if t["provider"] in ("paytm", "fampay") else []
+    return render_template("wallet_pay.html", others=others, r=r, t=t, left=max(int(t["deadline"] - time.time()), 0), qr_svg=svg,
                            pay_uri=pay_uri, checkout=chk, mins=max(int(round((t["deadline"] - t["created"]) / 60.0)), 1), page="upgrade" if t["purpose"] == "upgrade" else "wallet")
+
+
+@app.route("/wallet/switch/<int:tid>", methods=["POST"])
+@reseller_required
+def wallet_switch(tid):
+    """Same amount and purpose, but a QR from the other account. The old order is still checked, so a late payment is not lost."""
+    t = my_topup(tid)
+    m = request.form.get("method", "")
+    if t["status"] == "paid" or m not in sitepay.methods():
+        return redirect("/wallet/pay/%d" % tid)
+    try:
+        new = start_payment(request.r["id"], t["amount"], t["purpose"], m)
+    except Exception as e:
+        flash("Could not create the QR: %s" % e, "err")
+        return redirect("/wallet/pay/%d" % tid)
+    return redirect("/wallet/pay/%d" % new)
 
 
 @app.route("/wallet/status/<int:tid>")
@@ -4299,11 +4326,20 @@ def admin_gateway():
         a = f.get("action")
         if a == "set_ps":                               # quick ON / OFF switch: Paytm | FamPay | off
             want = f.get("gw") if f.get("gw") in ("paytm", "fampay") else ""
-            set_setting("ps_active", want)
-            if want and sitepay.active() != want:
-                flash("%s is ON, but its details are not complete yet. Fill them and press Save & Connect." % ("FamPay" if want == "fampay" else "Paytm"), "err")
+            on = {m: sitepay.is_on(m) for m in sitepay.METHODS}
+            if want:
+                on[want] = not on[want]                  # each button switches only its own method
             else:
-                flash(("%s is ON" % ("FamPay" if want == "fampay" else "Paytm")) if want else "Payment System is OFF", "ok")
+                on = dict.fromkeys(on, False)
+            for m, v in on.items():
+                set_setting("ps_on_" + m, "1" if v else "0")
+            set_setting("ps_active", next((m for m in on if on[m]), ""))
+            if want and on[want] and not sitepay.ready(want):
+                flash("%s is ON, but its details are not complete yet. Fill them and press Save & Connect." % sitepay.NAMES[want], "err")
+            elif want:
+                flash("%s is %s" % (sitepay.NAMES[want], "ON" if on[want] else "OFF"), "ok")
+            else:
+                flash("Payment System is OFF", "ok")
             return redirect("/admin/gateway")
         if a == "save_bn":
             if f.get("bn_key", "").strip():
@@ -4338,8 +4374,10 @@ def admin_gateway():
             flash("Saved", "ok")
             return redirect("/admin/gateway")
         if a == "save_ps":                              # save the accounts, then test them (Save & Connect)
-            on = f.get("ps_active", "")
-            set_setting("ps_active", on if on in ("paytm", "fampay") else "")
+            on = [m for m in sitepay.METHODS if f.get("ps_on_" + m)]
+            for m in sitepay.METHODS:
+                set_setting("ps_on_" + m, "1" if m in on else "0")
+            set_setting("ps_active", on[0] if on else "")
             for k, mx in (("ps_gw_url", 200), ("ps_fp_gmail", 120), ("ps_fp_upi", 80), ("ps_fp_shop", 60)):
                 if k in f:
                     set_setting(k, f.get(k, "").strip()[:mx])
@@ -4355,14 +4393,18 @@ def admin_gateway():
             except ValueError:
                 mn = 5
             set_setting("ps_minutes", str(mn))
-            ok, msg, uri = sitepay.connect_test()
-            set_setting("ps_connected", "1" if ok else "0")
-            who = "FamPay" if get_setting("ps_active") == "fampay" else "Paytm"
-            test = dict(ok=ok, msg=msg, note=msg, svg=safe_svg(uri) if (ok and uri) else "", img="", order="TEST (never credited)", who=who)
+            res = [(m,) + sitepay.connect_test(m) for m in on]          # test every ON method
+            ok = bool(res) and all(x[1] for x in res)
+            set_setting("ps_connected", "1" if any(x[1] for x in res) else "0")
+            msg = " | ".join("%s: %s" % (sitepay.NAMES[x[0]], x[2]) for x in res) or "Turn ON FamPay or Paytm first."
+            first = next((x for x in res if x[1] and x[3]), None)       # one test QR is shown
+            uri = first[3] if first else ""
+            who = sitepay.NAMES[first[0]] if first else " + ".join(sitepay.NAMES[m] for m in on)
+            test = dict(ok=ok, msg=msg, note=msg, svg=safe_svg(uri) if uri else "", img="", order="TEST (never credited)", who=who)
     tops = q("SELECT t.*, r.username FROM topups t JOIN resellers r ON r.id=t.reseller_id ORDER BY t.id DESC LIMIT 20")
     ps_on, ps_err = sitepay.status_line()
     pw_saved = bool("".join(get_setting("ps_fp_pw").split()))
-    return render_template("admin_gateway.html", ps_on=ps_on, ps_err=ps_err, ps_conn=get_setting("ps_connected") == "1", ps_pw_saved=pw_saved,
+    return render_template("admin_gateway.html", ps_flags={m: sitepay.is_on(m) for m in sitepay.METHODS}, ps_on=ps_on, ps_err=ps_err, ps_conn=get_setting("ps_connected") == "1", ps_pw_saved=pw_saved,
                            ps_active=("paytm" if get_setting("ps_active") == "gateway" else get_setting("ps_active")), ps_gw_url=get_setting("ps_gw_url"),
                            ps_gw_tok_saved=bool(get_setting("ps_gw_token").strip()), ps_fp_gmail=get_setting("ps_fp_gmail"), ps_fp_upi=get_setting("ps_fp_upi"),
                            ps_fp_shop=get_setting("ps_fp_shop"), ps_minutes=sitepay.minutes(),
@@ -5380,248 +5422,6 @@ def inject_background(resp):
     return resp
 
 
-# ---- v17 step 1: slim admin look + tap sound (admin and reseller) with an ON/OFF switch at the bottom
-ADMIN_SLIM_CSS = (
-    "<style id=admin-slim>"
-    "html body{font-size:13px;line-height:1.45}"
-    "html body .wrap{padding:10px 12px}"
-    "html body .wrap h2{font-size:16px!important;font-weight:600!important;margin:4px 0 10px!important;padding-bottom:8px!important;gap:8px}"
-    "html body h1{font-size:18px!important;font-weight:600!important}"
-    "html body h3,html body .wrap .card h3{font-size:14px!important;font-weight:600!important;margin:0 0 8px!important}"
-    "html body b,html body strong,html body th,html body .logo,html body .brand,html body label{font-weight:600!important}"
-    "html body [style*=\"font-weight:800\"],html body [style*=\"font-weight:700\"]{font-weight:600!important}"
-    "html body .card,html body .wrap .card{padding:12px!important;margin:10px 0!important;border-radius:14px!important;box-shadow:0 4px 16px rgba(0,0,0,.10)!important}"
-    "html body .grid{gap:9px;grid-template-columns:repeat(auto-fit,minmax(130px,1fr))}"
-    "html body .stat,html body .wrap .stat{padding:11px 12px!important;border-radius:13px!important}"
-    "html body .stat b,html body .wrap .stat b{font-size:19px!important}"
-    "html body .kpi b,html body .wide b{font-size:20px!important}"
-    "html body input,html body select,html body textarea,html body .wrap input:not([type=checkbox]):not([type=radio]):not([type=file]),html body .wrap select,html body .wrap textarea{font-size:13px!important;min-height:36px!important;padding:7px 10px!important;border-radius:10px!important}"
-    "html body textarea{font-size:12.5px!important;min-height:80px!important}"
-    "html body input[type=file]{min-height:0!important;padding:6px 8px!important;font-size:12px!important}"
-    "html body button,html body .btn,html body .wrap button,html body .wrap .btn{font-size:12.5px!important;font-weight:500!important;min-height:34px!important;padding:6px 12px!important;border-radius:10px!important;box-shadow:none!important;letter-spacing:0!important}"
-    "html body button .ic,html body .btn .ic{width:15px;height:15px;margin-right:4px}"
-    "html body .btabs{padding:6px!important;border-radius:13px!important;gap:5px!important;top:56px!important}"
-    "html body .btabs button{min-height:32px!important;font-size:12.5px!important}"
-    "html body .pill{font-size:11px!important;padding:2px 9px!important;font-weight:500!important}"
-    "html body code,html body pre{font-size:12px!important}"
-    "html body th,html body td{font-size:12.5px!important;padding:8px 6px!important}"
-    "html body th{font-size:10.5px!important;font-weight:600!important}"
-    "html body .mu,html body .hint,html body small{font-size:11.5px!important}"
-    "html body .aqg{grid-template-columns:repeat(auto-fill,minmax(128px,1fr))!important;gap:7px!important}"
-    "html body .aqg a{padding:10px 11px!important;font-size:13px!important;font-weight:600!important;border-radius:11px!important}"
-    "html body .aqg small{font-size:11px!important;font-weight:400!important}"
-    "html body .adr a{font-size:13.5px!important;padding:9px 12px!important;border-radius:10px!important}"
-    "html body .adr a small{font-size:10.5px!important}"
-    "html body .agh{font-size:10.5px!important;font-weight:600!important;margin:12px 4px 3px!important}"
-    "html body .adr .ax{font-size:24px!important;min-height:0!important;padding:0 6px!important}"
-    "html body .atop,html body .top{background:var(--bg)!important;-webkit-backdrop-filter:none!important;backdrop-filter:none!important;padding:8px 12px!important;gap:10px!important}"
-    "html body .aburger,html body .iconbtn,html body .burger{width:38px!important;height:38px!important;min-height:0!important;border-radius:11px!important;padding:0!important}"
-    "html body .aburger i{width:18px!important;height:2px!important}"
-    "html body .atop .logo{font-size:13px!important}"
-    "html body .ic{stroke-width:1.7}"
-    "@media(max-width:700px){"
-    "html body .devt,html body .devt tbody{display:block;width:100%}"
-    "html body .devt tr:first-child{display:none}"
-    "html body .devt tr{display:block;border:1px solid var(--bd);border-radius:12px;padding:10px 11px;margin:8px 0}"
-    "html body .devt td{display:block;border:0!important;padding:3px 0!important;white-space:normal!important}"
-    "html body .devt td:last-child{padding-top:8px!important}"
-    "html body .devt td:last-child form{display:flex;gap:6px;flex-wrap:wrap}"
-    "}"
-    "</style>")
-
-SND_CSS = ("<style id=snd-css>.sndsw{position:fixed;left:12px;bottom:calc(16px + env(safe-area-inset-bottom,0px));z-index:40;"
-           "display:flex;align-items:center;justify-content:center;gap:4px;width:52px!important;height:42px!important;min-height:0!important;"
-           "padding:0!important;border-radius:10px!important;border:1px solid var(--bd)!important;background:var(--bg)!important;"
-           "color:var(--mu)!important;box-shadow:0 4px 14px rgba(0,0,0,.35)!important}"
-           ".sndsw.on{color:var(--ac,#8b5cf6)!important}.sndsw svg{width:22px;height:22px;fill:none;stroke:currentColor;stroke-width:2;stroke-linecap:round;stroke-linejoin:round}"
-           ".sndsw .w,.sndsw.on .x{display:none}.sndsw.on .w,.sndsw .x{display:block}.sndrow{height:64px}</style>")
-SND_ROW = ('<div class=sndrow><button type=button class=sndsw aria-label="Tap sound on or off"><svg viewBox="0 0 24 24">'
-           '<path d="M11 5 6 9H2v6h4l5 4z"/><path class=w d="M15.5 8.5a5 5 0 0 1 0 7M19 5a10 10 0 0 1 0 14"/>'
-           '<path class=x d="m16 9 6 6m0-6-6 6"/></svg></button></div>')
-SND_JS = ("<script>(function(){if(window.__tk)return;window.__tk=1;var K='tapsnd',cx=null;"
-          "function on(){try{return localStorage.getItem(K)!=='0'}catch(e){return true}}"
-          "function tick(){if(!on())return;try{var A=window.AudioContext||window.webkitAudioContext;cx=cx||new A();if(cx.state==='suspended')cx.resume();"
-          "var o=cx.createOscillator(),g=cx.createGain(),t=cx.currentTime;o.type='sine';o.frequency.setValueAtTime(1600,t);o.frequency.exponentialRampToValueAtTime(950,t+.03);"
-          "g.gain.setValueAtTime(.0001,t);g.gain.exponentialRampToValueAtTime(.11,t+.004);g.gain.exponentialRampToValueAtTime(.0001,t+.05);"
-          "o.connect(g);g.connect(cx.destination);o.start(t);o.stop(t+.07)}catch(e){}}"
-          "function sync(){document.querySelectorAll('.sndsw').forEach(function(s){s.classList.toggle('on',on())})}"
-          "document.addEventListener('click',function(e){var t=e.target.closest&&e.target.closest('button,a,summary,select,label,.tile,.krow,.aburger,[onclick],input[type=checkbox],input[type=radio]');"
-          "if(!t||t.disabled)return;if(t.classList.contains('sndsw')){try{localStorage.setItem(K,on()?'0':'1')}catch(x){}sync();tick();return}tick()},true);"
-          "sync();document.addEventListener('DOMContentLoaded',sync);new MutationObserver(sync).observe(document.documentElement,{childList:true,subtree:true})})();</script>")
-
-
-
-PROD_CSS = ("<style id=prod-ui>"
- "html body .ptabs{display:flex;gap:6px;position:sticky;top:54px;z-index:6;background:var(--bg);padding:6px 0 8px;margin:0 0 4px}"
- "html body .ptabs button{flex:1;min-height:34px!important;border:1px solid var(--bd)!important;background:var(--card)!important;color:var(--tx)!important;font-weight:500!important}"
- "html body .ptabs button.on{background:linear-gradient(135deg,#8b5cf6,#6366f1)!important;color:#fff!important;border-color:transparent!important}"
- "html body .wrap[data-pt=products]>[data-tab=add],html body .wrap[data-pt=products]>[data-tab=order],html body .wrap[data-pt=products]>[data-tab=ids]{display:none!important}"
- "html body .wrap[data-pt=add]>[data-tab=products],html body .wrap[data-pt=add]>[data-tab=order],html body .wrap[data-pt=add]>[data-tab=ids]{display:none!important}"
- "html body .wrap[data-pt=order]>[data-tab=products],html body .wrap[data-pt=order]>[data-tab=add],html body .wrap[data-pt=order]>[data-tab=ids]{display:none!important}"
- "html body .wrap[data-pt=ids]>[data-tab=products],html body .wrap[data-pt=ids]>[data-tab=add],html body .wrap[data-pt=ids]>[data-tab=order]{display:none!important}"
- "html body .psearch input{width:100%}"
- "html body .pcard.phide{display:none!important}"
- "html body .pcard>div:first-child{gap:6px;flex-wrap:wrap}"
- "html body .pcard>div:first-child h3{flex:1;min-width:0;margin:0!important}"
- "html body .pcard>div:first-child form button{min-height:28px!important;padding:3px 10px!important;font-size:12px!important}"
- "html body .pcount{font-size:11px;color:var(--mu);font-weight:400;margin-left:2px;white-space:nowrap}html body .pcard .pill{white-space:nowrap}"
- "html body tr.plrow>td{background:transparent!important}"
- "html body .pcard>div:first-child form button.r{background:transparent!important;border:1px solid #f43f5e!important;color:#f43f5e!important}"
- "html body .pcard details{display:inline-block;vertical-align:top;margin:4px 6px 4px 0!important}"
- "html body .pcard details[open]{display:block;width:100%}"
- "html body .pcard details>summary{list-style:none;padding:5px 11px;border:1px solid var(--bd);border-radius:20px;font-size:12px!important;cursor:pointer}"
- "html body .pcard details>summary::-webkit-details-marker{display:none}"
- "html body .plans,html body .plans tbody{display:block!important;width:100%}"
- "html body .plans tr:first-child{display:none!important}"
- "html body tr.plrow{display:flex!important;flex-wrap:wrap;gap:8px;border:1px solid var(--bd);border-left:3px solid var(--pm,#8b5cf6);border-radius:12px;padding:8px 10px;margin:7px 0;background:rgba(128,128,150,.06)}"
- "html body tr.plrow[data-mode=stock]{--pm:#10b981}html body tr.plrow[data-mode=random]{--pm:#8b5cf6}"
- "html body tr.plrow[data-mode=vsh],html body tr.plrow[data-mode=tahir],html body tr.plrow[data-mode=elite],html body tr.plrow[data-mode=api]{--pm:#22d3ee}"
- "html body tr.plrow>td{display:none!important;border:0!important;padding:0!important;white-space:normal!important}"
- "html body tr.plrow.open>td{display:block!important}"
- "html body tr.plrow.open>td:nth-of-type(1){display:none!important}"
- "html body tr.plrow.open>td:nth-of-type(2),html body tr.plrow.open>td:nth-of-type(5),html body tr.plrow.open>td:nth-of-type(6){flex:0 0 100%}"
- "html body tr.plrow.open>td:nth-of-type(3),html body tr.plrow.open>td:nth-of-type(4){flex:1 1 40%;min-width:0}"
- "html body tr.plrow.open>td:nth-of-type(3)::before{content:'Reseller price'}html body tr.plrow.open>td:nth-of-type(4)::before{content:'User price'}html body tr.plrow.open>td:nth-of-type(5)::before{content:'Key source'}"
- "html body tr.plrow.open>td:nth-of-type(n+3):nth-of-type(-n+5)::before{display:block;font-size:11px;opacity:.65;margin-bottom:3px}"
- "html body tr.plrow.open>td input[name=price],html body tr.plrow.open>td input[name=user_price],html body tr.plrow.open>td select[name=mode]{width:100%!important}"
- "html body tr.plrow.open>td:nth-of-type(6){display:flex!important;gap:6px;flex-wrap:wrap;align-items:center}"
- "html body tr.plrow.open>td:nth-of-type(6) form{display:inline-flex!important}"
- "html body .psum{flex:0 0 100%;display:flex;align-items:center;gap:7px;flex-wrap:wrap;cursor:pointer;font-size:12px}"
- "html body .psum .d{font-weight:600;font-size:13px;padding:3px 10px;border-radius:20px;background:rgba(139,92,246,.16);color:var(--tx)}"
- "html body .psum .p{color:var(--mu)}html body .psum .p b{color:var(--tx);font-weight:600!important}"
- "html body .psum .m{padding:2px 8px;border-radius:20px;border:1px solid var(--pm,#8b5cf6);font-size:11px}"
- "html body .psum .s{padding:2px 8px;border-radius:20px;background:rgba(16,185,129,.16);font-size:11px}"
- "html body .psum .i{margin-left:auto;color:var(--mu);font-size:11px}html body .psum .p{flex:0 0 100%;order:9}"
- "html body .psum .c{color:var(--ac);transition:.2s}html body tr.plrow.open .psum .c{transform:rotate(180deg)}"
- "html body table.idt,html body table.idt tbody{display:block;width:100%}"
- "html body table.idt tr:first-child{display:none}"
- "html body table.idt tr{display:block;border:1px solid var(--bd);border-radius:12px;padding:9px 11px;margin:8px 0}"
- "html body table.idt td{display:block;border:0!important;padding:2px 0!important}"
- "html body table.idt td:nth-of-type(1){font-weight:600;font-size:13.5px!important}"
- "html body table.idt td:nth-of-type(2)::before{content:'Product ID  ';font-size:11px;opacity:.6}"
- "html body table.idt td:nth-of-type(3)::before{content:'Plan IDs';display:block;font-size:11px;opacity:.6;margin-top:4px}"
- "</style>")
-PROD_JS = r"""<script>(function(){
-var W=document.querySelector('.wrap');if(!W)return;
-var T=[['products','Products'],['add','Add'],['order','Order'],['ids','IDs']],K='rgPT';
-function tx(e){return (e.textContent||'').replace(/\s+/g,' ').trim()}
-function classify(){Array.prototype.forEach.call(W.children,function(el,i){
- if(el.dataset.tab)return;var t='products',n=el.tagName;
- if(i===0||n==='SCRIPT'||n==='STYLE'||n==='FORM'||el.id==='bulkbar'||el.classList.contains('ptabs'))t='all';
- else if(el.classList.contains('card')){var h=el.querySelector('h3'),s=h?tx(h):'';
-  if(/Product ID & Plan ID list/i.test(s))t='ids';else if(/Arrange & rename/i.test(s))t='order';else if(/^Add (Product|Plan)/i.test(s))t='add'}
- el.dataset.tab=t})}
-function setTab(t){W.dataset.pt=t;try{sessionStorage.setItem(K,t)}catch(e){}
- W.querySelectorAll('.ptabs button').forEach(function(b){b.classList.toggle('on',b.dataset.t===t)})}
-function sum(tr){var q=function(n){return tr.querySelector('[name='+n+']')};
- var d=q('days'),u=q('unit'),p=q('price'),up=q('user_price'),m=q('mode');if(!d||!m)return;
- var unit=u&&u.selectedOptions[0]?u.selectedOptions[0].text:'',n=d.value;if(n==='1')unit=unit.replace(/s$/,'');
- tr.dataset.mode=m.value;var st=tr.querySelector('a.btn .pill'),sm=tr.querySelector('.psum');
- sm.innerHTML='';function add(c,t){var s=document.createElement('span');s.className=c;if(t&&t.nodeType)s.appendChild(t);else s.textContent=t;sm.appendChild(s);return s}
- add('d',n+' '+unit);
- add('m',m.selectedOptions[0]?m.selectedOptions[0].text:'');
- if(st)add('s','Stock '+tx(st));
- var i=add('i','#'+tr.dataset.id);var cc=document.createElement('span');cc.className='c';cc.textContent=' \u25BE';i.appendChild(cc);
- var a=add('p','');a.appendChild(document.createTextNode('Reseller '));var b=document.createElement('b');b.textContent=p?p.value:'';a.appendChild(b);
- a.appendChild(document.createTextNode('  \u00B7  User '));var e=document.createElement('b');e.textContent=up?up.value:'';a.appendChild(e)}
-function decorate(){
- W.querySelectorAll('tr.plrow').forEach(function(tr){if(tr.querySelector('.psum'))return;
-  var s=document.createElement('div');s.className='psum';tr.insertBefore(s,tr.firstChild);sum(tr);
-  s.addEventListener('click',function(){tr.classList.toggle('open')})});
- W.querySelectorAll('.card').forEach(function(c){var t=c.querySelector('table.plans');
-  if(t&&!c.classList.contains('pcard')){c.classList.add('pcard');var h=c.querySelector('h3'),n=t.querySelectorAll('tr.plrow').length;
-   if(h){var s=document.createElement('span');s.className='pcount';s.textContent=n+(n===1?' plan':' plans');h.appendChild(s)}}
-  var id=c.querySelector('table');if(id&&!id.classList.contains('plans')&&/Plan ID list/i.test(tx(c)))id.classList.add('idt')})}
-function init(){classify();
- var h=W.firstElementChild,bar=document.createElement('div');bar.className='ptabs';bar.dataset.tab='all';
- T.forEach(function(x){var b=document.createElement('button');b.type='button';b.dataset.t=x[0];b.textContent=x[1];b.onclick=function(){setTab(x[0])};bar.appendChild(b)});
- h.after(bar);
- var first=W.querySelector('.card:has(table.plans)'),box=document.createElement('div');box.className='psearch card';box.dataset.tab='products';
- box.style.padding='8px';box.innerHTML='<input type=search placeholder="Search products..." autocomplete=off>';
- if(first)first.before(box);else bar.after(box);
- box.querySelector('input').oninput=function(){var v=this.value.toLowerCase();W.querySelectorAll('.pcard').forEach(function(c){var h=c.querySelector('h3');c.classList.toggle('phide',v&&tx(h).toLowerCase().indexOf(v)<0)})};
- decorate();var t='products';try{t=sessionStorage.getItem(K)||t}catch(e){}setTab(t)}
-W.addEventListener('input',function(e){var tr=e.target.closest&&e.target.closest('tr.plrow');if(tr&&tr.querySelector('.psum'))sum(tr)});
-W.addEventListener('change',function(e){var tr=e.target.closest&&e.target.closest('tr.plrow');if(tr&&tr.querySelector('.psum'))sum(tr)});
-var pend=0;new MutationObserver(function(){if(pend)return;pend=1;requestAnimationFrame(function(){pend=0;
- if(!W.querySelector(':scope>.ptabs'))init();else{classify();decorate()}})}).observe(W,{childList:true});
-init()})();</script>"""
-
-
-BOT_CSS = ("<style id=bot-ui>"
- "html body .btabs{gap:5px!important;padding:6px!important;flex-wrap:nowrap!important}"
- "html body .btabs button{flex:1 1 0!important;min-width:0!important;font-size:11.5px!important;padding:6px 3px!important;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}"
- "html body .bcard{border-left:3px solid var(--bd)!important}"
- "html body .bcard[data-st=ok]{border-left-color:#10b981!important}html body .bcard[data-st=wait]{border-left-color:#f59e0b!important}html body .bcard[data-st=bad]{border-left-color:#f43f5e!important}"
- "html body .bcard>div:first-child>div:first-child>b:first-child{font-size:14px!important}html body .bcard>div:first-child .mu b{font-size:inherit!important;color:var(--tx);font-weight:600!important}"
- "html body .bcard>div:first-child .mu{font-size:11.5px!important;line-height:1.55;margin-top:3px}"
- "html body .bcard>div:first-child code{font-size:11px!important;padding:1px 6px}"
- "html body .bsec{font-size:10.5px;letter-spacing:.1em;text-transform:uppercase;color:var(--ac);font-weight:600;margin:14px 0 6px}"
- "html body .bacc{gap:6px!important;margin-top:0!important}"
- "html body .bacc>a,html body .bacc>form{flex:1 1 44%}"
- "html body .bacc>a .btn,html body .bacc>a.btn,html body .bacc>form button{width:100%;text-align:center}"
- "html body .bacc>a.btn{display:flex;align-items:center;justify-content:center;min-height:34px}"
- "html body .blogin{flex:0 0 100%;padding:7px 10px;border:1px dashed var(--bd);border-radius:10px;font-size:12px!important}"
- "html body .blogin code{cursor:pointer;word-break:break-all}"
- "html body .bctl{display:grid!important;grid-template-columns:repeat(4,1fr);gap:6px!important;margin-top:0!important}"
- "html body .bctl>form,html body .bctl>a{margin:0;min-width:0}html body .bctl>form button,html body .bctl>a button{width:100%;padding:6px 2px!important}"
- "html body .bctl .ic{display:none}"
- "html body .bctl>.bext{grid-column:1/-1;order:9;display:flex!important;gap:0!important}"
- "html body .bext input{flex:1;width:auto!important;border-radius:10px 0 0 10px!important}"
- "html body .bctl>.bext{flex-wrap:nowrap!important}html body .bctl>.bext button{width:auto!important;flex:0 0 auto;padding:6px 16px!important;border-radius:0 10px 10px 0!important;white-space:nowrap}"
- "html body .bfiles{margin-top:12px}"
- "html body .bfiles>summary{list-style:none;display:inline-block;padding:5px 12px;border:1px solid var(--bd);border-radius:20px;font-size:12px;cursor:pointer}"
- "html body .bfiles>summary::-webkit-details-marker{display:none}"
- "html body .bfiles form{display:flex!important;flex-direction:column;align-items:stretch;gap:6px!important;margin-top:10px!important;padding:10px;border:1px solid var(--bd);border-radius:12px}"
- "html body .bfiles form input[type=file]{width:100%!important;max-width:100%}"
- "html body .bfiles form a{display:block}html body .bfiles form a button{width:100%}"
- "html body .bdanger{margin-top:14px;padding-top:10px;border-top:1px solid var(--bd);display:flex;justify-content:flex-end}"
- "html body .bdanger button.r{background:transparent!important;border:1px solid #f43f5e!important;color:#f43f5e!important}"
- "html body .bdanger .ic{width:14px;height:14px}"
- "</style>")
-BOT_JS = r"""<script>(function(){
-var W=document.querySelector('.wrap'),h=W&&W.querySelector('h2');if(!W||!h||!/Reseller Bots/i.test(h.textContent))return;
-function copy(t){try{navigator.clipboard.writeText(t);if(window.rgToast)rgToast('Copied '+t,'ok')}catch(e){}}
-function lab(el,t){var d=document.createElement('div');d.className='bsec';d.textContent=t;el.before(d)}
-function enh(){W.querySelectorAll(':scope>.card').forEach(function(c){
- if(c.dataset.benh)return;var del=c.querySelector('form[action$="/delete"]');if(!del)return;c.dataset.benh='1';c.classList.add('bcard');
- var head=c.firstElementChild,pl=head&&head.querySelector('.pill');
- if(pl)c.dataset.st=pl.classList.contains('a')?'ok':(pl.classList.contains('c')?'wait':'bad');
- var rows=c.querySelectorAll(':scope>div.row'),acc=rows[0],ctl=rows[1];
- if(acc&&ctl){acc.classList.add('bacc');ctl.classList.add('bctl');lab(acc,'Panel access');lab(ctl,'Control');
-  var lg=acc.querySelector('span.mu');if(lg){lg.classList.add('blogin');lg.querySelectorAll('code').forEach(function(k){k.title='Tap to copy';k.onclick=function(){copy(k.textContent)}})}
-  var ex=ctl.querySelector('form[action$="/extend"]');if(ex)ex.classList.add('bext');
-  var dz=document.createElement('div');dz.className='bdanger';if(del.parentNode===ctl)dz.appendChild(del);c.appendChild(dz);
-  var fl=c.querySelectorAll(':scope>form[enctype]');
-  if(fl.length){var d=document.createElement('details');d.className='bfiles';var s=document.createElement('summary');s.textContent='Database & bot code';d.appendChild(s);
-   fl.forEach(function(f){d.appendChild(f)});c.insertBefore(d,dz)}}})}
-var pend=0;new MutationObserver(function(){if(pend)return;pend=1;requestAnimationFrame(function(){pend=0;enh()})}).observe(W,{childList:true});
-enh()})();</script>"""
-
-@app.after_request
-def slim_admin(resp):
-    try:
-        if resp.status_code != 200 or resp.mimetype != "text/html" or resp.direct_passthrough:
-            return resp
-        html = resp.get_data(as_text=True)
-        i = html.rfind("</body>")
-        if i < 0 or "id=snd-css" in html:
-            return resp
-        admin = request.path.startswith("/admin")
-        shell = ("class=atop" in html or 'class="atop"' in html or "class=top" in html or 'class="top"' in html)
-        if not shell:
-            return resp
-        extra = (ADMIN_SLIM_CSS if admin else "") + SND_CSS + SND_ROW + SND_JS
-        if admin and request.path.rstrip("/") == "/admin/products":
-            extra += PROD_CSS + PROD_JS
-        if admin and request.path.rstrip("/") == "/admin/bots":
-            extra += BOT_CSS + BOT_JS
-        resp.set_data(html[:i] + extra + html[i:])
-    except Exception as e:
-        print("[slim] %s" % e)
-    return resp
-
-
 # ---- v18: forms are sent in the background (no full page refresh) -> nav.js
 try:
     with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "nav.js"), encoding="utf-8") as _fh:
@@ -5926,7 +5726,6 @@ def admin_backup_restore():
         c.execute("DELETE FROM tg_link")
         c.execute("COMMIT")
         _SET_CACHE.clear()
-        load_admin_user()                               # restored username works at once, no restart needed
         try:
             idkeep.ensure(c)
             idkeep.snapshot(c)                              # old backups have no id memory: remember the restored ids
@@ -6642,11 +6441,12 @@ if _a in _t2 and "/admin/feedback" not in _t2:
 
 # ---- built-in payment system: Admin > Gateway page (Paytm MID + UPI / FamPay Gmail + app password + UPI), same as the RG bot
 _GW_NEW = """<div class=card><h3>{{ic('qr',20)}} Payment System <span class="pill {{'g' if ps_conn and ps_on else 'e'}}">{{ (ps_on|upper ~ ' ON') if ps_conn and ps_on else 'Not connected' }}</span></h3>
-<p class=mu>Paytm works through your gateway (URL + API token); FamPay is built in. Fill the account, choose which one is <b>ON</b>, press <b>Save &amp; Connect</b>. The QR is made from the ON account, the payment is detected automatically and the balance is added at once.</p>
+<p class=mu>Paytm works through your gateway (URL + API token); FamPay is built in. Fill the account, turn <b>ON</b> one or both, press <b>Save &amp; Connect</b>. The customer chooses the QR, the payment is detected automatically and the balance is added at once.</p>
 {% if ps_err %}<div class="flash err">{{ps_err}}</div>{% endif %}
 <form method=post autocomplete=off><input type=hidden name=action value=save_ps>
-<p class=mu>ON account (the QR is created from this one)</p>
-<select name=ps_active style="width:100%"><option value="" {{'selected' if ps_active not in ('paytm','fampay')}}>OFF</option><option value=paytm {{'selected' if ps_active=='paytm'}}>Paytm ON</option><option value=fampay {{'selected' if ps_active=='fampay'}}>FamPay ON</option></select>
+<p class=mu>ON accounts (turn on both to let the customer choose)</p>
+<label style="display:block"><input type=checkbox name=ps_on_fampay value=1 {{'checked' if ps_flags.fampay}}> FamPay ON</label>
+<label style="display:block"><input type=checkbox name=ps_on_paytm value=1 {{'checked' if ps_flags.paytm}}> Paytm ON</label>
 <p class=mu style="margin-top:16px"><b>PAYTM</b> &mdash; your payment gateway: URL + API token only (Paytm MID / UPI ID / shop name are saved on the gateway site)</p>
 <p class=mu>Gateway URL</p><input name=ps_gw_url value="{{ps_gw_url}}" placeholder="http://paygatway.shop" autocomplete=off autocapitalize=off style="width:100%">
 <p class=mu style="margin-top:10px">API token{% if ps_gw_tok_saved %} &mdash; saved. Leave empty to keep it.{% endif %}</p><input name=ps_gw_token type=password placeholder="paste the API key" autocomplete=new-password style="width:100%">
@@ -6660,8 +6460,8 @@ _GW_NEW = """<div class=card><h3>{{ic('qr',20)}} Payment System <span class="pil
 <button class=g style="margin-top:14px">{{ic('save')}} Save &amp; Connect</button>
 <p class=hint>Paytm: the site creates the QR through your gateway, asks the gateway about the order and credits only on SUCCESS with the exact amount. FamPay: the site reads the &ldquo;money received&rdquo; mail in the Gmail (IMAP must be ON), only real FamPay mails count, and every open order gets its own amount (a few paise are added when two orders would have the same amount). Many payments at the same time are fine.</p></form>
 <form method=post style="margin-top:10px;display:flex;gap:10px;flex-wrap:wrap"><input type=hidden name=action value=set_ps>
-<button name=gw value=paytm class="{{'g' if ps_active=='paytm' else 'o'}}">Paytm {{'&#9679; ON' if ps_active=='paytm' else 'OFF'}}</button>
-<button name=gw value=fampay class="{{'g' if ps_active=='fampay' else 'o'}}">FamPay {{'&#9679; ON' if ps_active=='fampay' else 'OFF'}}</button>
+<button name=gw value=paytm class="{{'g' if ps_flags.paytm else 'o'}}">Paytm {{'&#9679; ON' if ps_flags.paytm else 'OFF'}}</button>
+<button name=gw value=fampay class="{{'g' if ps_flags.fampay else 'o'}}">FamPay {{'&#9679; ON' if ps_flags.fampay else 'OFF'}}</button>
 <button name=gw value="" class=o>All OFF</button></form></div>
 """
 _g0 = TEMPLATES["admin_gateway.html"]
@@ -6827,8 +6627,11 @@ def unlimited_buy():
     if not gw_is_ready():
         flash("QR payment is not set up. Pay from your wallet.", "err")
         return redirect("/unlimited")
+    page = choose_method(price)
+    if page:
+        return page
     try:
-        tid = start_payment(r["id"], price, "unl:%d:%d" % (oid, days))
+        tid = start_payment(r["id"], price, "unl:%d:%d" % (oid, days), request.form.get("method", ""))
     except Exception as e:
         flash("Could not create the QR: %s" % e, "err")
         return redirect("/unlimited")
@@ -6969,6 +6772,20 @@ TEMPLATES["wallet_pay.html"] = _wp2
 
 
 
+# ---- FamPay + Paytm both ON: choose page, and "try the other QR" on the payment page
+TEMPLATES["choose_pay.html"] = """{% extends 'rbase.html' %}{% block c %}
+<h2 style="margin-top:14px">Choose payment QR</h2><div class=mu>Amount: <b>{{CURRENCY}}{{amt|money}}</b>. If one does not work, you can use the other.</div>
+<form class=card method=post action="{{action}}">{% for k,v in keep %}<input type=hidden name="{{k}}" value="{{v}}">{% endfor %}
+{% for m,n in methods %}<button class=genb name=method value="{{m}}" style="font-size:16px;margin-top:10px">{{ic('qr',20)}} {{n}} UPI QR</button>{% endfor %}</form>
+<a class=btn href="/wallet">Back</a>{% endblock %}"""
+_mark = "<div id=ok {{'hidden' if t.status!='paid'}}>"
+_sw = """{% if others and t.status!='paid' %}<div id=sw style="margin-top:12px"><div class=mu>Payment failing? Try the other QR. If money was already deducted, do not pay again.</div>
+{% for m,n in others %}<form method=post action="/wallet/switch/{{t.id}}"><input type=hidden name=method value="{{m}}"><button class=btn style="margin-top:8px">{{ic('qr',18)}} Pay with {{n}} QR</button></form>{% endfor %}</div>{% endif %}
+"""
+assert _mark in TEMPLATES["wallet_pay.html"]
+TEMPLATES["wallet_pay.html"] = TEMPLATES["wallet_pay.html"].replace(_mark, _sw + _mark, 1).replace(
+    "$('ok').hidden=false;", "$('ok').hidden=false;if($('sw'))$('sw').hidden=true;", 1)
+
 app.jinja_env.loader = DictLoader(TEMPLATES)
 
 
@@ -7071,8 +6888,9 @@ botmake.setup(app, data_dir=DATA_DIR, q=q, db=db, get_setting=get_setting, set_s
               owner_admin=tg_admin, esc=esc, money_txt=money_txt, rl_blocked=rl_blocked, rl_hit=rl_hit,
               tz_offset=TZ_OFFSET, notify_admin=_bm_notify_owner)
 
+# ---- RESET RELAY (auto key reset through a Telegram account) -> resetrelay.py
 try:
-    load_admin_user()                                        # saved from Admin > Admin Login
+    ADMIN_USER = get_setting("admin_user") or ADMIN_USER      # saved from Admin > Admin Login
 except Exception as _e:
     print("[admin-user] %s" % _e)
 import extras  # noqa: E402
@@ -7080,11 +6898,10 @@ extras.setup(app, q=q, get_setting=get_setting, set_setting=set_setting, admin_r
              api_enabled=api_enabled, status={"tahir": prov_status, "vsh": vsh_status, "lic": lic_status}, rates={"tahir": tahir_rate, "vsh": vsh_rate, "lic": lic_rate}, resync=lambda: auto_price_run(),
              send=lambda text: bool(tg_admin()) and bot.send(tg_admin(), text, what="low API balance"))
 
-# ---- RESET SYSTEM (per-product reset API) -> resetsys.py
-import resetsys  # noqa: E402
-resetsys.setup(app, q=q, db=db, get_setting=get_setting, set_setting=set_setting,
-               reseller_required=reseller_required, admin_required=admin_required, api_guard=api_guard,
-               tz_offset=TZ_OFFSET)
+import resetrelay  # noqa: E402
+resetrelay.setup(app, q=q, get_setting=get_setting, set_setting=set_setting,
+                 reseller_required=reseller_required, admin_required=admin_required, api_guard=api_guard,
+                 notify_admin=_bm_notify_admin, esc=esc, tz_offset=TZ_OFFSET)
 
 # ---- PART 1: Price Control (% per product / per account + below-cost alert) and Admin Devices (login time, remove = logout)
 import adminplus  # noqa: E402

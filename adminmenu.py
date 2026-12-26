@@ -10,7 +10,7 @@ GROUPS = [
     ("People", [("resellers", "Resellers", "Balance, ban, manage"), ("subs", "Sub-Resellers", "Resellers under resellers"),
                 ("users", "Users", "Your customers"), ("unlimited", "Unlimited", "Unlimited passes"), ("feedback", "Feedback", "Messages from people")]),
     ("API Connections", [("main-api", "Tahir API", "Connect and import"), ("vsh", "VIP Seller Hub", "Connect and import"),
-                         ("lic", "License API", "Connect and import"), ("elite", "Elite API", "Connect"), ("reset-system", "Reset System", "Key reset APIs")]),
+                         ("lic", "License API", "Connect and import"), ("elite", "Elite API", "Connect"), ("reset-relay", "Reset Relay", "")]),
     ("Payment & Bots", [("gateway", "Gateway", "Payment settings"), ("telegram", "Telegram", "Telegram bot"), ("bots", "Bots", "")]),
     ("AI", [("ai", "AI Support", "Help for customers"), ("ai-log", "Admin AI", "Your assistant")]),
     ("Security", [("security", "Admin Login", "Username and password"), ("access", "Access & Login", "Who can log in"),
