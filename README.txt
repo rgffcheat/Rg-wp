@@ -528,3 +528,10 @@ Stock keys are NOT added through chat (a typo would sell a wrong key): use Admin
 Admin AI can now: send announcements (all / one account), delete them, answer customer reports (customer sees the reply in his announcements),
 switch maintenance mode, rename the website, save shop rules for the customer AI, and UNDO the last change (balance, ban/role, prices, special prices, product edit, maintenance).
 Admin > Admin AI: paste the Gemini key there + "Test key" button (free key: aistudio.google.com/apikey). A server variable GEMINI_API_KEY, if set, wins.
+
+
+==== PRO RESELLER = USD (v26) ====
+After deploy: 1) Admin > Pro USD: save the exchange rate (old Pro accounts' rupees move to USD once).
+2) Set default USD prices (a plan with no price is hidden from Pro). 3) Optional: per-reseller prices.
+Pro accounts cannot use rupee-only services (unlimited offers, bot plans, sub-resellers).
+Start command is unchanged (Procfile). Back up panel.db before deploying.

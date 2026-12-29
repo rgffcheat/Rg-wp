@@ -115,18 +115,22 @@ def build_changes(form):
     plans = q(sql + " ORDER BY p.id, pl.id", args)
     ch = []
     if acct == "all":
-        if side not in ("both", "reseller", "user"):
+        if side not in ("both", "reseller", "user", "pro", "all"):
             return [], "Choose what to change."
         for pl in plans:
             cost = float(pl["cost"] or 0)
-            if side in ("both", "reseller"):
+            if side in ("both", "reseller", "all"):
                 old = float(pl["price"] or 0)
                 ch.append(dict(plan_id=pl["id"], product=pl["pname"], plan=pl["name"], side="reseller", old=old,
                                new=round(max(old * f, 0), 2), cost=cost, rid=0))
-            if side in ("both", "user"):
+            if side in ("both", "user", "all"):
                 old = float(upo(pl))
                 ch.append(dict(plan_id=pl["id"], product=pl["pname"], plan=pl["name"], side="user", old=old,
                                new=round(max(old * f, 0), 2), cost=cost, rid=0))
+            if side in ("pro", "all"):
+                old = float(pl["pro_usd"] or 0)
+                ch.append(dict(plan_id=pl["id"], product=pl["pname"], plan=pl["name"], side="pro", old=old,
+                               new=round(max(old * f, 0), 2), cost=0, rid=0))
         return ch, None
     if not acct.isdigit():
         return [], "Choose an account."
@@ -135,10 +139,17 @@ def build_changes(form):
         return [], "Account not found."
     if int(r["parent_id"] or 0):
         return [], "This is a sub-reseller: his price follows his parent's price + the parent's markup. Change the parent instead."
-    for pl in plans:
-        old = float(price_for(r["id"], pl)[0])
-        ch.append(dict(plan_id=pl["id"], product=pl["pname"], plan=pl["name"], side="account", old=old,
-                       new=round(max(old * f, 0), 2), cost=float(pl["cost"] or 0), rid=r["id"]))
+    if r["role"] == "pro":
+        for pl in plans:
+            cp = q("SELECT usd FROM pro_prices WHERE reseller_id=? AND plan_id=?", (r["id"], pl["id"]), one=True)
+            old = float(cp["usd"] if cp and cp["usd"] else (pl["pro_usd"] or 0))
+            ch.append(dict(plan_id=pl["id"], product=pl["pname"], plan=pl["name"], side="pro_account", old=old,
+                           new=round(max(old * f, 0), 2), cost=0, rid=r["id"]))
+    else:
+        for pl in plans:
+            old = float(price_for(r["id"], pl)[0])
+            ch.append(dict(plan_id=pl["id"], product=pl["pname"], plan=pl["name"], side="account", old=old,
+                           new=round(max(old * f, 0), 2), cost=float(pl["cost"] or 0), rid=r["id"]))
     return ch, None
 
 
@@ -153,6 +164,11 @@ def apply_changes(ch, form):
                 c.execute("UPDATE plans SET price=? WHERE id=?", (x["new"], x["plan_id"]))
             elif x["side"] == "user":
                 c.execute("UPDATE plans SET user_price=? WHERE id=?", (x["new"], x["plan_id"]))
+            elif x["side"] == "pro":
+                c.execute("UPDATE plans SET pro_usd=? WHERE id=?", (x["new"], x["plan_id"]))
+            elif x["side"] == "pro_account":
+                c.execute("INSERT OR REPLACE INTO pro_prices(reseller_id,plan_id,usd) VALUES(?,?,?)",
+                          (x["rid"], x["plan_id"], x["new"]))
             else:
                 c.execute("INSERT OR REPLACE INTO custom_prices(reseller_id,plan_id,price) VALUES(?,?,?)",
                           (x["rid"], x["plan_id"], x["new"]))
@@ -191,7 +207,7 @@ PRICE_HTML = """{% extends 'abase.html' %}{% block c %}<h2>{{ic('wallet',24)}} P
 <select name=acct id=acct style=\"width:100%\"><option value=all {{'selected' if f.acct=='all'}}>EVERYBODY (normal prices of the plans)</option>
 {% for a in accts %}<option value=\"{{a.id}}\" {{'selected' if f.acct==a.id|string}}>{{a.username}} ({{a.role or 'reseller'}})</option>{% endfor %}</select>
 <div id=sidebox><p class=mu style=\"margin-top:10px\">What to change (only for EVERYBODY)</p>
-<select name=side style=\"width:100%\"><option value=both {{'selected' if f.side=='both'}}>Reseller price + User price</option><option value=reseller {{'selected' if f.side=='reseller'}}>Only Reseller price</option><option value=user {{'selected' if f.side=='user'}}>Only User price</option></select>
+<select name=side style=\"width:100%\"><option value=both {{'selected' if f.side=='both'}}>Reseller price + User price</option><option value=reseller {{'selected' if f.side=='reseller'}}>Only Reseller price</option><option value=user {{'selected' if f.side=='user'}}>Only User price (INR)</option><option value=pro {{'selected' if f.side=='pro'}}>Only Pro Reseller price (USD)</option><option value=all {{'selected' if f.side=='all'}}>All 3 prices (INR + USD)</option></select>
 <label class=mu style=\"display:flex;gap:8px;align-items:center;margin-top:10px\"><input type=checkbox name=custom value=1 style=\"width:auto\" {{'checked' if f.custom}}> Also change resellers' special (custom) prices</label></div>
 <p class=mu style=\"margin-top:10px\">Percentage (%) &mdash; plus raises, minus lowers (e.g. 10 or -10)</p>
 <input name=pct type=number step=any min=-90 max=1000 value=\"{{f.pct}}\" required style=\"width:160px\">
@@ -202,7 +218,7 @@ PRICE_HTML = """{% extends 'abase.html' %}{% block c %}<h2>{{ic('wallet',24)}} P
 {% if prev %}<div class=card><h3>{{ic('check',20)}} Preview &mdash; nothing is saved yet</h3>
 <p class=mu><b>{{prev|length}}</b> price(s) will change by <b>{{'%+g'|format(f.pct|float)}}%</b>.{% if bad %} <span class=\"pill e\">{{bad}} will be BELOW provider price</span>{% endif %}</p>
 <div class=tw><table><tr><th>Product</th><th>Plan</th><th>Price</th><th>Now</th><th>New</th></tr>
-{% for x in prev[:150] %}<tr><td>{{x.product}}</td><td>{{x.plan}}</td><td>{{ {'reseller':'Reseller','user':'User','account':'This account'}[x.side] }}</td><td>{{'%.2f'|format(x.old)}}</td>
+{% for x in prev[:150] %}<tr><td>{{x.product}}</td><td>{{x.plan}}</td><td>{{ {'reseller':'Reseller (INR)','user':'User (INR)','pro':'Pro (USD)','pro_account':'This Pro account (USD)','account':'This account (INR)'}[x.side] }}</td><td>{{'%.2f'|format(x.old)}}</td>
 <td>{{'%.2f'|format(x.new)}}{% if x.cost>0 and x.new < x.cost-0.004 %} <span class=\"pill e\">LOSS (provider {{'%.2f'|format(x.cost)}})</span>{% endif %}</td></tr>{% endfor %}</table></div>
 {% if prev|length>150 %}<p class=mu>Showing the first 150 of {{prev|length}}.</p>{% endif %}
 <form method=post style=\"margin-top:12px\"><input type=hidden name=action value=apply>
@@ -255,7 +271,7 @@ def _swap_prices_card(T):
     a = t.find("{% if r.role!='user' %}<div class=card><h3>Custom Prices</h3>")
     b = t.find("{% endif %}\n{% if r.role=='user' and not r.deleted %}", a if a >= 0 else 0)
     if a >= 0 and b > a:
-        T["admin_reseller.html"] = t[:a] + PROD_PRICES_HTML + t[b + len("{% endif %}"):]
+        T["admin_reseller.html"] = t[:a] + "{% if r.role!='pro' %}" + PROD_PRICES_HTML + "{% endif %}" + t[b + len("{% endif %}"):]
 
 
 def _link(T, before_href, new_href, label, page):
@@ -369,6 +385,9 @@ def setup(app, **helpers):
         from flask import abort
         r = q("SELECT * FROM resellers WHERE id=?", (rid,), one=True) or abort(404)
         back = "/admin/reseller/%d" % rid
+        if r["role"] == "pro":
+            flash("Pro Reseller prices are USD. Use the Pro USD price settings.", "err")
+            return redirect("/admin/pro-usd?rid=%d" % rid)
         if int(r["parent_id"] or 0):
             flash("Sub-reseller prices follow his parent. Change the parent instead.", "err")
             return redirect(back)

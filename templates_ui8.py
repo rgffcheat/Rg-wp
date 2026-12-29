@@ -106,7 +106,7 @@ _pr = _pr.replace(_c, "<option value=random>Auto-generate</option><option value=
 _k = _pr.rfind("{% endblock %}")
 _pr = _pr[:_k] + _js + _pr[_k:]
 # bulk save: also watch + send the Elite Plan ID
-_pr = _pr.replace("input[name=price],input[name=user_price],select[name=mode]'", "input[name=price],input[name=user_price],select[name=mode],input[name=elite_pid]'", 1)
+_pr = _pr.replace("input[name=pro_usd],select[name=mode]')}", "input[name=pro_usd],select[name=mode],input[name=elite_pid]')}", 1)
 _pr = _pr.replace("mode:val(tr,'mode')}}", "mode:val(tr,'mode'),elite_pid:val(tr,'elite_pid')}}", 1)
 assert "elite_pid:val" in _pr and "input[name=elite_pid]" in _pr
 # ---- Add Product: name + any number of plans in ONE form
@@ -117,7 +117,7 @@ _card = """<div class=card><h3>{{ic('box',20)}} Add Product</h3><form method=pos
 <button class=g style="margin-top:10px">Save product</button></form>
 <template id=ptpl><div class=prow style="border-top:1px solid var(--bd);margin-top:10px;padding-top:10px;display:flex;flex-wrap:wrap;gap:6px">
 <input name=p_days type=number min=1 placeholder="Days" required style="width:90px"><select name=p_unit style="width:100px"><option value=days>Days</option><option value=hours>Hours</option></select><button type=button class="r pdel" aria-label="Remove plan">&times;</button>
-<input name=p_user_price type=number step=any min=0.01 placeholder="User price" required style="flex:1;min-width:110px"><input name=p_price type=number step=any min=0.01 placeholder="Reseller price" required style="flex:1;min-width:110px">
+<input name=p_user_price type=number step=any min=0.01 placeholder="User price (₹)" required style="flex:1;min-width:110px"><input name=p_price type=number step=any min=0.01 placeholder="Reseller price (₹)" required style="flex:1;min-width:110px"><input name=p_pro_usd type=number step=0.01 min=0 placeholder="Pro Reseller price ($)" style="flex:1;min-width:110px">
 <select name=p_mode style="width:100%"><option value=stock>Manual keys</option><option value=api>External API</option><option value=random>Auto-generate</option><option value=vsh>VIP Seller Hub</option><option value=tahir>Tahir API</option><option value=elite>Elite API</option></select>
 <input name=p_pid autocomplete=off style="display:none;width:100%"></div></template></div>
 <script>(function(){var box=document.getElementById('prows'),tpl=document.getElementById('ptpl');if(!box||!tpl)return;
@@ -178,5 +178,32 @@ T["admin_security.html"] = """{% extends 'abase.html' %}{% block c %}<h2>{{ic('s
 <p class=mu style="margin-top:10px">New password again</p><input name=confirm type=password autocomplete=new-password style="width:100%" required>
 <br><button class=g style="margin-top:12px">{{ic('bolt')}} Send code to my bot</button></form>
 {% endif %}</div>{% endblock %}"""
+
+# ---- Pro USD deposit presentation: never expose INR amounts in Pro-facing UI.
+# The submitted hidden amount remains INR for the existing gateway/server-side flow.
+_pro_old = r"""{{CURRENCY}}{{a}}{% if r.role=='pro' and pro_fx %}<small style="display:block">${{'%.2f'|format(a/pro_fx)}}</small>{% endif %}"""
+_pro_new = r"""{% if r.role=='pro' and pro_fx %}${{'%.2f'|format(a/pro_fx)}}{% else %}{{CURRENCY}}{{a}}{% endif %}"""
+assert _pro_old in T["wallet.html"], "Pro wallet amount display template not found"
+T["wallet.html"] = T["wallet.html"].replace(_pro_old, _pro_new, 1)
+
+# On the QR page, Pro users see only the USD amount they will receive.
+# Normal users/resellers retain the exact existing INR display.
+_pay_old = r"""{% if t.provider=='binance' %}{{'%.2f'|format(t.pay_amount)}} USDT <span class=mu style="font-size:15px">= {{CURRENCY}}{{t.amount|money}}</span>{% else %}{{CURRENCY}}{{(t.pay_amount or t.amount)|money}}{% endif %}"""
+_pay_new = r"""{% if r.role=='pro' and t.usd %}${{'%.2f'|format(t.usd)}} USD{% elif t.provider=='binance' %}{{'%.2f'|format(t.pay_amount)}} USDT <span class=mu style="font-size:15px">= {{CURRENCY}}{{t.amount|money}}</span>{% else %}{{CURRENCY}}{{(t.pay_amount or t.amount)|money}}{% endif %}"""
+assert _pay_old in T["wallet_pay.html"], "Payment page amount heading not found"
+T["wallet_pay.html"] = T["wallet_pay.html"].replace(_pay_old, _pay_new, 1)
+
+_scan_old = r"""{% if t.provider=='binance' %}Open <b>Binance</b> app &rarr; Scan, and pay exactly <b>{{'%.2f'|format(t.pay_amount)}} USDT</b>{% else %}Scan and pay exactly <b>{{CURRENCY}}{{(t.pay_amount or t.amount)|money}}</b>{% endif %}{% if t.purpose=='upgrade' %} to become a reseller{% else %} to add it to your wallet{% endif %}."""
+_scan_new = r"""{% if r.role=='pro' and t.usd %}Scan the QR to pay the INR amount shown in your UPI app and receive <b>${{'%.2f'|format(t.usd)}} USD</b>{% elif t.provider=='binance' %}Open <b>Binance</b> app &rarr; Scan, and pay exactly <b>{{'%.2f'|format(t.pay_amount)}} USDT</b>{% else %}Scan and pay exactly <b>{{CURRENCY}}{{(t.pay_amount or t.amount)|money}}</b>{% endif %}{% if t.purpose=='upgrade' %} to become a reseller{% else %} to add it to your wallet{% endif %}."""
+assert _scan_old in T["wallet_pay.html"], "Payment page scan instruction not found"
+T["wallet_pay.html"] = T["wallet_pay.html"].replace(_scan_old, _scan_new, 1)
+
+_success_old = "{{CURRENCY}}{{t.amount|money}} added. New balance: <b id=nb style=\"color:#34d399\">{{r.balance|cur}}</b>"
+_success_new = "{% if r.role=='pro' and t.usd %}${{'%.2f'|format(t.usd)}} USD added. New balance: <b id=nb style=\"color:#34d399\">${{'%.2f'|format(r.usd_balance or 0)}}</b>{% else %}{{CURRENCY}}{{t.amount|money}} added. New balance: <b id=nb style=\"color:#34d399\">{{r.balance|cur}}</b>{% endif %}"
+assert _success_old in T["wallet_pay.html"], "Payment success amount text not found"
+T["wallet_pay.html"] = T["wallet_pay.html"].replace(_success_old, _success_new, 1)
+
+# The active payment template has no gateway-brand heading (e.g. "Paytm QR"); keep it that way.
+assert "Paytm QR" not in T["wallet_pay.html"]
 
 TEMPLATES = T

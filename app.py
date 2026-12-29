@@ -277,6 +277,9 @@ def q(sql, args=(), one=False, commit=False):
         c.close()
 
 
+import prousd  # noqa: E402
+
+
 def init_db():
     c = db()
     c.executescript("""
@@ -382,6 +385,7 @@ def init_db():
                      ("bulk_up", "INTEGER NOT NULL DEFAULT 0")):
         if col not in rcols:
             c.execute("ALTER TABLE resellers ADD COLUMN %s %s" % (col, ddl))
+    prousd.migrate(c)
     c.commit()
     c.close()
 
@@ -413,10 +417,11 @@ app.jinja_env.filters["money"] = lambda v: ("%.2f" % float(v)).rstrip("0").rstri
 
 
 def _cur(v):
-    return CURRENCY + app.jinja_env.filters["money"](v)
+    return ("$%.2f" % float(v or 0)) if prousd.USD.get() else CURRENCY + app.jinja_env.filters["money"](v)
 
 
 app.jinja_env.filters["cur"] = _cur
+app.jinja_env.filters["inr_"] = lambda v: CURRENCY + app.jinja_env.filters["money"](v)
 app.jinja_env.globals.update(BRAND=BRAND, year=time.gmtime().tm_year, CURRENCY=CURRENCY)
 
 
@@ -499,6 +504,8 @@ def sub_apply(base, rules, plan_id, product_id):
 def price_for(rid, plan):
     """(price, custom?)  USER accounts always pay the user price; sub-resellers pay their parent's price + markup;
     resellers pay custom price or reseller price."""
+    if role_of(rid) == "pro":
+        return (prousd.price_for(rid, plan), False)
     if role_of(rid) == "user":
         cpu = q("SELECT price FROM custom_prices WHERE reseller_id=? AND plan_id=?", (rid, plan["id"]), one=True)
         return (cpu["price"], True) if cpu else (user_price_of(plan), False)
@@ -509,7 +516,7 @@ def price_for(rid, plan):
     cp = q("SELECT price FROM custom_prices WHERE reseller_id=? AND plan_id=?", (rid, plan["id"]), one=True)
     if cp:
         return (cp["price"], True)
-    return (extras.pro_price(plan) if role_of(rid) == "pro" else plan["price"], False)
+    return (plan["price"], False)
 
 
 _SET_CACHE = {}          # v18: settings are cached in memory (the big background picture was re-read from disk on EVERY page)
@@ -1396,14 +1403,18 @@ def catalog(rid, with_unl=False):
             if pl["mode"] == "provider" and (src not in ("tahir", "vsh", "lic", "elite") or not en.get(src, True)) and not stock.get(pl["id"], 0):
                 continue
             gone = pl["mode"] == "provider" and not stock.get(pl["id"], 0) and aiextra.out_of_stock(src, pl["prov_pid"])
-            if user:
+            if pro:
+                price, cst = prousd.price(rid, pl["id"]), False
+                if price is None:
+                    continue
+            elif user:
                 price, cst = (custom[pl["id"]], True) if pl["id"] in custom else (user_price_of(pl), False)
             elif par:
                 price, cst = sub_apply(custom.get(pl["id"], pl["price"]), rules, pl["id"], p["id"]), False
             elif pl["id"] in custom:
                 price, cst = custom[pl["id"]], True
             else:
-                price, cst = (extras.pro_price(pl) if pro else pl["price"]), False
+                price, cst = pl["price"], False
             list_price = price
             if p["id"] in unl_set:
                 price = 0.0
@@ -1492,7 +1503,13 @@ def buy(rid, plan_id, via="panel"):
         if int(pl["product_hidden"] or 0):
             raise ValueError("This product is hidden by the administrator and cannot be purchased.")
         parent_id, margin = 0, 0.0
-        if (r["role"] or "reseller") == "user":
+        is_pro = r["role"] == "pro"
+        wallet = "usd_balance" if is_pro else "balance"
+        if is_pro:
+            price = prousd.price(rid, plan_id, c)
+            if price is None:
+                raise ValueError("This plan is not available for your account.")
+        elif (r["role"] or "reseller") == "user":
             cpu = c.execute("SELECT price FROM custom_prices WHERE reseller_id=? AND plan_id=?", (rid, plan_id)).fetchone()
             price = cpu["price"] if cpu else user_price_of(pl)
         elif int(r["parent_id"] or 0):                       # sub-reseller: parent's price + the markup his parent set
@@ -1504,11 +1521,11 @@ def buy(rid, plan_id, via="panel"):
             margin = round(price - base, 2)
         else:
             cp = c.execute("SELECT price FROM custom_prices WHERE reseller_id=? AND plan_id=?", (rid, plan_id)).fetchone()
-            price = cp["price"] if cp else (extras.pro_price(pl) if r["role"] == "pro" else pl["price"])
+            price = cp["price"] if cp else pl["price"]
         unlimited = bool(unl_active(rid, pl["product_id"], c))
         if unlimited:                                         # UNLIMITED PASS: this product costs nothing while the pass is running
             price, margin = 0.0, 0.0
-        if price > 0 and r["balance"] < price:
+        if price > 0 and r[wallet] + 1e-9 < price:
             raise ValueError("Insufficient balance")
         now = int(time.time())
         mode, key = (pl["mode"] or "random"), None
@@ -1541,10 +1558,15 @@ def buy(rid, plan_id, via="panel"):
             raw = secrets.token_hex(8).upper()
             key = pre + "-" + "-".join(raw[i:i + 4] for i in range(0, 16, 4))
         exp = now + plan_secs(pl)
-        c.execute("UPDATE resellers SET balance=balance-? WHERE id=?", (price, rid))
+        c.execute("UPDATE resellers SET %s=ROUND(%s-?,2) WHERE id=?" % (wallet, wallet), (price, rid))
+        if is_pro:                      # reports keep rupees in price; usd keeps what the Pro really paid
+            usd, price_inr = price, prousd.cents(price * prousd.rate(c))
+        else:
+            usd, price_inr = None, price
         if key:
             c.execute("INSERT INTO license_keys(reseller_id,product_name,plan_name,key,price,created,expires,via) "
-                      "VALUES(?,?,?,?,?,?,?,?)", (rid, pl["pname"], pl["name"], key, price, now, exp, via))
+                      "VALUES(?,?,?,?,?,?,?,?)", (rid, pl["pname"], pl["name"], key, price_inr, now, exp, via))
+            c.execute("UPDATE license_keys SET usd=? WHERE id=last_insert_rowid()", (usd,))
             credit_margin(c, parent_id, rid, margin, "%s %s" % (pl["pname"], pl["name"]))
         c.execute("COMMIT")
     except Exception:
@@ -1573,21 +1595,25 @@ def buy(rid, plan_id, via="panel"):
             aiextra.delivery_failed(r["username"], pl["pname"], pl["name"], price, e, False)
             raise ValueError("%s. Your balance was NOT refunded automatically because the key may still be created - please contact admin." % e)
         except Exception as e:
-            c.execute("UPDATE resellers SET balance=balance+? WHERE id=?", (price, rid))
+            c.execute("UPDATE resellers SET %s=ROUND(%s+?,2) WHERE id=?" % (wallet, wallet), (price, rid))
             c.close()
             extras.check_later(provider_src if mode == "provider" else "")
             aiextra.delivery_failed(r["username"], pl["pname"], pl["name"], price, e, True)
             raise ValueError("Provider error, balance refunded: %s" % str(e)[:120])
         c.execute("INSERT INTO license_keys(reseller_id,product_name,plan_name,key,price,created,expires,via) "
-                  "VALUES(?,?,?,?,?,?,?,?)", (rid, pl["pname"], pl["name"], key, price, now, exp, via))
+                  "VALUES(?,?,?,?,?,?,?,?)", (rid, pl["pname"], pl["name"], key, price_inr, now, exp, via))
+        c.execute("UPDATE license_keys SET usd=? WHERE id=last_insert_rowid()", (usd,))
         credit_margin(c, parent_id, rid, margin, "%s %s" % (pl["pname"], pl["name"]))
         extras.check_later(provider_src if mode == "provider" else "")
     c.close()
-    bal = q("SELECT balance FROM resellers WHERE id=?", (rid,), one=True)["balance"]
+    bal = q("SELECT %s FROM resellers WHERE id=?" % wallet, (rid,), one=True)[0]
+    mark = prousd.USD.set(is_pro)
     try:
         notify_purchase(r, pl, price, bal, key, via)
     except Exception:
         pass
+    finally:
+        prousd.USD.reset(mark)
     fb_post_async(r, pl, key)           # v18.9: masked post to the customer feedback channel
     return dict(key=key, price=price, expires=exp, balance=bal, product=pl["pname"], plan=pl["name"], unlimited=unlimited)
 
@@ -1706,11 +1732,12 @@ def credit_topup(tid, d):
             pass
         elif upgrade:                                         # paid "Full Reseller Upgrade": becomes a reseller AND the paid amount is added to the wallet
             c.execute("UPDATE resellers SET role='reseller', otp_on=1 WHERE id=? AND role='user'", (t["reseller_id"],))
-            c.execute("UPDATE resellers SET balance=balance+?, bulk_up=0 WHERE id=?", (t["amount"], t["reseller_id"]))
+            prousd.credit(c, t["reseller_id"], t["amount"], tid)
             c.execute("INSERT OR REPLACE INTO settings(k,v) VALUES(?,?)", ("upg_%d" % t["reseller_id"], "1"))
             _SET_CACHE.clear()
         else:
-            c.execute("UPDATE resellers SET balance=balance+? WHERE id=?", (t["amount"], t["reseller_id"]))
+            prousd.credit(c, t["reseller_id"], t["amount"], tid, fx_rate=(t["fx_rate"] if t["fx_rate"] else None),
+                          usd_amount=(t["usd"] if t["usd"] else None))
         c.execute("COMMIT")
         try:
             rr = c.execute("SELECT * FROM resellers WHERE id=?", (t["reseller_id"],)).fetchone()
@@ -1901,7 +1928,7 @@ def reseller_required(f):
         if (r["role"] == "user" and not (r["tg_chat"] or "").strip() and link_required()
                 and not request.path.startswith(LINK_OK)):          # users must link Telegram first (website -> bot)
             return redirect("/link-telegram")
-        request.r = r
+        request.r = prousd.view(r)
         return f(*a, **k)
     return w
 
@@ -2051,7 +2078,7 @@ def esc(v):
 
 
 def money_txt(v):
-    return CURRENCY + app.jinja_env.filters["money"](v)
+    return ("$%.2f" % float(v or 0)) if prousd.USD.get() else CURRENCY + app.jinja_env.filters["money"](v)
 
 
 def device_decision(did, approve):
@@ -2100,7 +2127,7 @@ def ua_label(ua):
 
 
 def inr(v):
-    return "%s INR" % money_txt(v)
+    return "%s %s" % (money_txt(v), "USD" if prousd.USD.get() else "INR")
 
 
 def purchase_text(pname, validity, price, bal, key, via, buyer=None):
@@ -2939,7 +2966,7 @@ def dashboard():
     cnt = lambda since: q("SELECT COUNT(*) FROM license_keys WHERE reseller_id=? AND created>=?", (rid, since), one=True)[0]
     stats = dict(
         today=cnt(midnight), week=cnt(week_start), month=cnt(month_start), total=cnt(0),
-        month_spent=q("SELECT COALESCE(SUM(price),0) FROM license_keys WHERE reseller_id=? AND created>=?",
+        month_spent=q("SELECT COALESCE(SUM(%s),0)" % ("usd" if request.r["role"] == "pro" else "price") + " FROM license_keys WHERE reseller_id=? AND created>=?",
                       (rid, month_start), one=True)[0],
         products=q("SELECT COUNT(*) FROM products", one=True)[0],
         month_name=time.strftime("%B %Y", lt))
@@ -3353,15 +3380,23 @@ def my_topup(tid):
 @reseller_required
 def wallet():
     tops = q("SELECT * FROM topups WHERE reseller_id=? AND purpose='wallet' ORDER BY id DESC LIMIT 8", (request.r["id"],))
-    return render_template("wallet.html", r=request.r, amts=wallet_amounts(), tops=tops,
-                           cmin=custom_min(), cmax=CUSTOM_MAX, ready=gw_is_ready(), bn_ok=bn_ready(), bn_rate=bn_conf()[2], page="wallet")
+    fx = prousd.rate() if request.r["role"] == "pro" else 0
+    min_usd = float(num(get_setting("pro_min_deposit_usd", "10"), 10))
+    amts = wallet_amounts()
+    if request.r["role"] == "pro" and fx:
+        amts = [a for a in amts if prousd.cents(a / fx) >= min_usd]
+    return render_template("wallet.html", r=request.r, amts=amts, tops=tops,
+                           cmin=custom_min(), cmax=CUSTOM_MAX, ready=gw_is_ready(), bn_ok=bn_ready(), bn_rate=bn_conf()[2],
+                           pro_min_usd=min_usd, pro_fx=fx, page="wallet")
 
 
 def start_payment(rid, amt, purpose, method=""):
     """Create a payment on the ON account (Paytm or FamPay, built in) and save it. Returns topup id. Raises on error."""
     now, prov = int(time.time()), (method if method == "binance" or method in sitepay.enabled() else gw_active())
-    ex = q("SELECT id FROM topups WHERE reseller_id=? AND amount=? AND purpose=? AND provider=? AND status='pending' AND deadline>? "
-           "ORDER BY id DESC", (rid, amt, purpose, prov, now), one=True)
+    owner = q("SELECT role FROM resellers WHERE id=?", (rid,), one=True)
+    ex = None if owner and owner["role"] == "pro" else q(
+        "SELECT id FROM topups WHERE reseller_id=? AND amount=? AND purpose=? AND provider=? AND status='pending' AND deadline>? "
+        "ORDER BY id DESC", (rid, amt, purpose, prov, now), one=True)
     if ex:
         return ex["id"]
     if q("SELECT COUNT(*) FROM topups WHERE reseller_id=? AND status='pending' AND deadline>?", (rid, now), one=True)[0] >= 5:
@@ -3419,14 +3454,49 @@ def custom_min():
 @app.route("/wallet/create", methods=["POST"])
 @reseller_required
 def wallet_create():
+    is_pro = request.r["role"] == "pro"
+    if is_pro and request.form.get("custom_usd") == "1":
+        try:
+            usd_req = prousd.cents(request.form.get("usd_amount", ""))
+            minimum_usd = float(num(get_setting("pro_min_deposit_usd", "10"), 10))
+            fx = prousd.rate()
+            if not fx:
+                raise ValueError("USD exchange rate is not configured")
+            if usd_req < minimum_usd or usd_req <= 0 or usd_req > 100000:
+                raise ValueError("Minimum Pro deposit is $%.2f" % minimum_usd)
+            amt = prousd.cents(usd_req * fx)
+            if amt < 1 or amt > CUSTOM_MAX:
+                raise ValueError("Calculated INR amount is outside the allowed range")
+        except (ValueError, TypeError, ArithmeticError) as e:
+            flash(str(e) or "Enter a valid USD amount", "err")
+            return redirect("/wallet")
+        method, chooser = pick_gateway(amt)
+        if chooser:
+            return chooser
+        try:
+            tid = start_payment(request.r["id"], amt, "wallet", method)
+            q("UPDATE topups SET usd=?, fx_rate=? WHERE id=?", (usd_req, fx, tid), commit=True)
+        except Exception as e:
+            flash("Could not create the QR: %s" % e, "err")
+            return redirect("/wallet")
+        return redirect("/wallet/pay/%d" % tid)
     amt = int(num(request.form.get("amount")))
     if request.form.get("custom") == "1":
+        if is_pro:
+            flash("Pro Resellers must use Custom USD Deposit", "err")
+            return redirect("/wallet")
         if not (custom_min() <= amt <= CUSTOM_MAX):
             flash("Enter an amount from %d to %d" % (custom_min(), CUSTOM_MAX), "err")
             return redirect("/wallet")
     elif amt not in wallet_amounts():
         flash("Please choose one of the listed amounts", "err")
         return redirect("/wallet")
+    elif is_pro:
+        fx = prousd.rate()
+        minimum_usd = float(num(get_setting("pro_min_deposit_usd", "10"), 10))
+        if not fx or prousd.cents(amt / fx) < minimum_usd:
+            flash("Minimum Pro deposit is $%.2f" % minimum_usd, "err")
+            return redirect("/wallet")
     method = "binance" if request.form.get("method") == "binance" else ""
     if not method:
         method, chooser = pick_gateway(amt)
@@ -3434,6 +3504,12 @@ def wallet_create():
             return chooser
     try:
         tid = start_payment(request.r["id"], amt, "wallet", method)
+        if request.r["role"] == "pro":
+            fx = prousd.rate()
+            if not fx:
+                raise ValueError("USD exchange rate is not configured")
+            usd_amount = prousd.cents(amt / fx)
+            q("UPDATE topups SET usd=?, fx_rate=? WHERE id=?", (usd_amount, fx, tid), commit=True)
     except Exception as e:
         flash("Could not create the QR: %s" % e, "err")
         return redirect("/wallet")
@@ -3471,7 +3547,7 @@ def upgrade():
 @reseller_required
 def wallet_pay(tid):
     t = my_topup(tid)                                   # no gateway call here: the page opens instantly, polling does the checking
-    r = q("SELECT * FROM resellers WHERE id=?", (request.r["id"],), one=True)
+    r = prousd.view(q("SELECT * FROM resellers WHERE id=?", (request.r["id"],), one=True))
     svg = None
     if t["provider"] in ("paytm", "phonepe", "fampay", "binance") and (t["pay_uri"] or "").strip():
         try:
@@ -3489,7 +3565,7 @@ def wallet_pay(tid):
 def wallet_status(tid):
     st = check_topup(my_topup(tid))
     me = q("SELECT balance, role FROM resellers WHERE id=?", (request.r["id"],), one=True)
-    return jsonify(status=st, balance=me["balance"], role=me["role"])
+    return jsonify(status=st, balance=me["usd_balance"] if me["role"] == "pro" else me["balance"], role=me["role"])
 
 
 @app.route("/wallet/qr/<int:tid>")
@@ -3576,7 +3652,7 @@ def api_auth():
     r = q("SELECT * FROM resellers WHERE api_key=?", (k,), one=True) if k else None
     if not r or not r["active"] or r["deleted"] or acct_blocked(r):          # API works for resellers and users
         return None
-    return r
+    return prousd.view(r)
 
 
 def api_guard(f):
@@ -3614,14 +3690,14 @@ def api_connect():
     """Used by a bot when the reseller enters Server URL + API token: 'Connect successful' / 'Not connected'."""
     r = request.r
     return jsonify(success=True, connected=True, message="Connect successful",
-                   username=r["username"], balance=r["balance"], currency="INR",
+                   username=r["username"], balance=r["balance"], currency="USD" if r["role"] == "pro" else "INR",
                    server=request.host_url.rstrip("/"))
 
 
 @app.route("/api/v1/balance")
 @api_guard
 def api_balance():
-    return jsonify(success=True, username=request.r["username"], balance=request.r["balance"], currency="INR")
+    return jsonify(success=True, username=request.r["username"], balance=request.r["balance"], currency="USD" if request.r["role"] == "pro" else "INR")
 
 
 def _id_list(raw):
@@ -3653,10 +3729,11 @@ def api_products():
         have = {p["id"] for p in cat}
         missing = [i for i in want if i not in have]
         cat = [p for p in cat if p["id"] in want]
-    return jsonify(success=True, currency="INR", count=len(cat), missing_ids=missing, products=[
+    ccy = "USD" if request.r["role"] == "pro" else "INR"
+    return jsonify(success=True, currency=ccy, count=len(cat), missing_ids=missing, products=[
         dict(product_id=p["id"], name=p["name"], position=n,
              plans=[dict(plan_id=x["id"], name=x["name"], days=x["days"], hours=x["hours"], price=x.get("list_price", x["price"]),
-                         your_price=x["price"], unlimited=bool(x.get("unl")), currency="INR", available=(x["stock"] > 0 if x["mode"] == "stock" else True))
+                         your_price=x["price"], unlimited=bool(x.get("unl")), currency=ccy, available=(x["stock"] > 0 if x["mode"] == "stock" else True))
                     for x in p["plans"]])
         for n, p in enumerate(cat, 1)])
 
@@ -3665,6 +3742,12 @@ def api_products():
 @api_guard
 def api_purchase():
     d = request.get_json(silent=True) or request.form
+    idem = (request.headers.get("Idempotency-Key") or "")[:80]
+    if idem:
+        try:
+            q("INSERT INTO api_idem VALUES(?,?,?)", (request.r["id"], idem, int(time.time())), commit=True)
+        except sqlite3.IntegrityError:
+            return jsonify(success=False, error="DUPLICATE_REQUEST"), 409
     try:
         pid = int(d.get("plan_id"))
     except Exception:
@@ -3682,6 +3765,7 @@ def api_purchase():
 @api_guard
 def api_history():
     rows = q("SELECT * FROM license_keys WHERE reseller_id=? ORDER BY id DESC LIMIT 100", (request.r["id"],))
+    rows = [dict(x, price=x["usd"] if x["usd"] is not None else x["price"], currency="USD" if x["usd"] is not None else "INR") for x in rows]
     return jsonify(success=True, keys=[dict(key=x["key"], product=x["product_name"], plan=x["plan_name"],
                                             price=x["price"], created_at=x["created"], expires_at=x["expires"]) for x in rows])
 
@@ -3749,9 +3833,9 @@ def admin_products():
         if a == "product_full":                       # name + all plans, one Save
             f = request.form
             nm = f.get("name", "").strip()[:80]
-            cols = [f.getlist(k) for k in ("p_days", "p_unit", "p_user_price", "p_price", "p_mode", "p_pid")]
+            cols = [f.getlist(k) for k in ("p_days", "p_unit", "p_user_price", "p_price", "p_pro_usd", "p_mode", "p_pid")]
             rows_, bad = [], "" if nm and cols[0] and len({len(c) for c in cols}) == 1 else "Enter the product name and at least one plan."
-            for days_, unit, uprice_, price_, mode, pid_ in (zip(*cols) if not bad else []):
+            for days_, unit, uprice_, price_, pro_usd_, mode, pid_ in (zip(*cols) if not bad else []):
                 n, price, src = int(num(days_)), num(price_), ""
                 pid_ = re.sub(r"\s+", "", pid_)
                 if mode in ("elite", "vsh", "tahir"):
@@ -3763,14 +3847,17 @@ def admin_products():
                     bad = bad or "Every plan needs a time and a reseller price."
                 hours = n if unit == "hours" else 0
                 days = max(-(-n // 24), 1) if hours else n
-                rows_.append((days, hours, price, num(uprice_) or auto_user_price(price), mode, src, pid_))
+                pro_usd = num(pro_usd_)
+                if pro_usd < 0 or pro_usd >= 100000:
+                    bad = bad or "Pro Reseller USD price must be between 0 and 99999.99."
+                rows_.append((days, hours, price, num(uprice_) or auto_user_price(price), pro_usd, mode, src, pid_))
             if bad:
                 flash(bad, "err")
             else:
                 prid = q("INSERT INTO products(name,src_name,pos) VALUES(?,?,?)", (nm, nm, next_prod_pos()), commit=True)
-                for days, hours, price, uprice, mode, src, pid_ in rows_:
-                    plid = q("INSERT INTO plans(product_id,name,days,hours,price,user_price,mode) VALUES(?,?,?,?,?,?,?)",
-                             (prid, plan_label(days, hours), days, hours, price, uprice, mode), commit=True)
+                for days, hours, price, uprice, pro_usd, mode, src, pid_ in rows_:
+                    plid = q("INSERT INTO plans(product_id,name,days,hours,price,user_price,pro_usd,mode) VALUES(?,?,?,?,?,?,?,?)",
+                             (prid, plan_label(days, hours), days, hours, price, uprice, pro_usd, mode), commit=True)
                     if src:
                         link_plan(plid, src, pid_)
                 flash("%s saved with %d plan(s)" % (nm, len(rows_)), "ok")
@@ -3805,6 +3892,9 @@ def admin_products():
                 days = max(-(-n // 24), 1) if hours else n
                 price = num(request.form.get("price"))
                 uprice = num(request.form.get("user_price")) or auto_user_price(price)
+                pro_usd = num(request.form.get("pro_usd"))
+                if pro_usd < 0 or pro_usd >= 100000:
+                    raise ValueError("Pro Reseller USD price must be between 0 and 99999.99.")
                 mode, src = request.form.get("mode", "stock"), ""
                 pid_ = re.sub(r"\s+", "", request.form.get("elite_pid", ""))
                 if mode in ("elite", "vsh", "tahir"):
@@ -3812,9 +3902,9 @@ def admin_products():
                     if bad:
                         raise ValueError(bad)
                     src, mode = mode, "provider"
-                plid = q("INSERT INTO plans(product_id,name,days,hours,price,user_price,mode) VALUES(?,?,?,?,?,?,?)",
+                plid = q("INSERT INTO plans(product_id,name,days,hours,price,user_price,pro_usd,mode) VALUES(?,?,?,?,?,?,?,?)",
                          (int(request.form["product_id"]), plan_label(days, hours), days, hours,
-                          price, uprice, mode), commit=True)
+                          price, uprice, pro_usd, mode), commit=True)
                 if src:
                     link_plan(plid, src, pid_)
             except Exception as e:
@@ -3844,8 +3934,12 @@ def admin_products():
                 name = old["name"] if same else plan_label(days, hours)
                 price = num(request.form.get("price"))
                 uprice = num(request.form.get("user_price")) or auto_user_price(price)
-                q("UPDATE plans SET name=?, days=?, hours=?, price=?, user_price=?, mode=? WHERE id=?",
-                  (name, days, hours, price, uprice, mode, plid), commit=True)
+                pro_usd = num(request.form.get("pro_usd"))
+                if pro_usd < 0 or pro_usd >= 100000:
+                    flash("Pro Reseller USD price must be between 0 and 99999.99.", "err")
+                    return redirect("/admin/products")
+                q("UPDATE plans SET name=?, days=?, hours=?, price=?, user_price=?, pro_usd=?, mode=? WHERE id=?",
+                  (name, days, hours, price, uprice, pro_usd, mode, plid), commit=True)
                 if src:
                     link_plan(plid, src, epid)
         elif a == "bulk_plans":                 # v18.8: every changed plan saved with ONE button
@@ -3880,8 +3974,12 @@ def admin_products():
                     name = old["name"] if same else plan_label(days, hours)
                     price = num(it.get("price"))
                     uprice = num(it.get("user_price")) or auto_user_price(price)
-                    q("UPDATE plans SET name=?, days=?, hours=?, price=?, user_price=?, mode=? WHERE id=?",
-                      (name, days, hours, price, uprice, mode, plid), commit=True)
+                    pro_usd = num(it.get("pro_usd"))
+                    if pro_usd < 0 or pro_usd >= 100000:
+                        n_bad += 1
+                        continue
+                    q("UPDATE plans SET name=?, days=?, hours=?, price=?, user_price=?, pro_usd=?, mode=? WHERE id=?",
+                      (name, days, hours, price, uprice, pro_usd, mode, plid), commit=True)
                     if src:
                         link_plan(plid, src, epid)
                     n_ok += 1
@@ -4167,6 +4265,7 @@ def render_accounts(kind):
              "WHERE %s AND %s ORDER BY r.id DESC LIMIT 500" % (roles, cond), args)
     c = q("SELECT SUM(deleted=0 AND active=1) a, SUM(deleted=0 AND active=0) b, SUM(deleted=1) d FROM resellers r WHERE %s" % roles, one=True)
     cnt = dict(active=c["a"] or 0, banned=c["b"] or 0, deleted=c["d"] or 0)
+    rows = [dict(x, display_balance=("$%.2f" % float(x["usd_balance"] or 0)) if x["role"] == "pro" else money_txt(x["balance"])) for x in rows]
     return render_template("admin_accounts.html", pro_day=get_setting("pro_add_day", "1"), pro_hour=get_setting("pro_add_hour", "0"), kind=kind, rows=rows, st=st, sq=sq, cnt=cnt, seen=seen_unlinked(),
                            base="/admin/users" if kind == "user" else "/admin/resellers",
                            page="users" if kind == "user" else "resellers")
@@ -4209,11 +4308,10 @@ def admin_account_action(rid, act):
         q("UPDATE resellers SET deleted=1, deleted_at=? WHERE id=?", (int(time.time()), rid), commit=True)
         flash("%s moved to Deleted. You can restore it any time." % r["username"], "ok")
     elif act in ("pro", "unpro"):
-        if r["deleted"] or r["role"] == "user" or int(r["parent_id"] or 0):
-            flash("Only a main reseller can be a Pro Reseller", "err")
-        else:
-            q("UPDATE resellers SET role=?, otp_on=1, bulk_up=0 WHERE id=?", ("pro" if act == "pro" else "reseller", rid), commit=True)
-            flash("%s is %s" % (r["username"], "now a PRO Reseller" if act == "pro" else "a normal Reseller again"), "ok")
+        try:
+            flash(prousd.convert(rid, act == "pro"), "ok")
+        except ValueError as e:
+            flash(str(e), "err")
     elif act == "restore":
         q("UPDATE resellers SET deleted=0, deleted_at=0 WHERE id=?", (rid,), commit=True)
         flash("%s restored" % r["username"], "ok")
@@ -4243,9 +4341,11 @@ def admin_reseller(rid):
             if amt == 0:
                 flash("Enter an amount", "err")
             else:
-                before = r["balance"]
-                q("UPDATE resellers SET balance=MAX(balance+?,0) WHERE id=?", (amt, rid), commit=True)
-                after = q("SELECT balance FROM resellers WHERE id=?", (rid,), one=True)["balance"]
+                wallet = "usd_balance" if r["role"] == "pro" else "balance"
+                prousd.USD.set(r["role"] == "pro")
+                before = r[wallet]
+                q("UPDATE resellers SET %s=ROUND(MAX(%s+?,0),2) WHERE id=?" % (wallet, wallet), (amt, rid), commit=True)
+                after = q("SELECT %s FROM resellers WHERE id=?" % wallet, (rid,), one=True)[0]
                 if amt > 0:
                     try:
                         notify_topup(q("SELECT * FROM resellers WHERE id=?", (rid,), one=True), amt, "Admin panel")
@@ -4300,18 +4400,25 @@ def admin_reseller(rid):
         elif a == "prices":
             for pl in q("SELECT id FROM plans"):
                 v = request.form.get("p_%d" % pl["id"], "").strip()
-                if v == "":
+                if r["role"] == "pro":
+                    if v == "":
+                        q("DELETE FROM pro_prices WHERE reseller_id=? AND plan_id=?", (rid, pl["id"]), commit=True)
+                    else:
+                        q("INSERT OR REPLACE INTO pro_prices(reseller_id,plan_id,usd) VALUES(?,?,?)",
+                          (rid, pl["id"], max(num(v), 0)), commit=True)
+                elif v == "":
                     q("DELETE FROM custom_prices WHERE reseller_id=? AND plan_id=?", (rid, pl["id"]), commit=True)
                 else:
                     q("INSERT OR REPLACE INTO custom_prices(reseller_id,plan_id,price) VALUES(?,?,?)",
                       (rid, pl["id"], num(v)), commit=True)
-            flash("Custom prices saved", "ok")
+            flash("Pro USD prices saved" if r["role"] == "pro" else "Custom INR prices saved", "ok")
         elif a in ("delete", "restore", "purge"):
             return admin_account_action(rid, a)
         return redirect("/admin/reseller/%d" % rid)
     cat = catalog(rid)
-    pinfo = {x["id"]: dict(cost=float(x["cost"] or 0), norm=float(user_price_of(x) if r["role"] == "user" else (extras.pro_price(x) if r["role"] == "pro" else x["price"]) or 0))
+    pinfo = {x["id"]: dict(cost=float(x["cost"] or 0), norm=float(user_price_of(x) if r["role"] == "user" else ((prousd.price(rid, x["id"]) or 0) if r["role"] == "pro" else x["price"]) or 0))
              for x in q("SELECT * FROM plans")}
+    r = prousd.view(r)
     return render_template("admin_reseller.html", r=r, cat=cat, pinfo=pinfo, seen=seen_unlinked(), page="resellers")
 
 
@@ -5518,13 +5625,13 @@ PROD_CSS = ("<style id=prod-ui>"
  "html body tr.plrow>td{display:none!important;border:0!important;padding:0!important;white-space:normal!important}"
  "html body tr.plrow.open>td{display:block!important}"
  "html body tr.plrow.open>td:nth-of-type(1){display:none!important}"
- "html body tr.plrow.open>td:nth-of-type(2),html body tr.plrow.open>td:nth-of-type(5),html body tr.plrow.open>td:nth-of-type(6){flex:0 0 100%}"
+ "html body tr.plrow.open>td:nth-of-type(2),html body tr.plrow.open>td:nth-of-type(5),html body tr.plrow.open>td:nth-of-type(6),html body tr.plrow.open>td:nth-of-type(7){flex:0 0 100%}"
  "html body tr.plrow.open>td:nth-of-type(3),html body tr.plrow.open>td:nth-of-type(4){flex:1 1 40%;min-width:0}"
- "html body tr.plrow.open>td:nth-of-type(3)::before{content:'Reseller price'}html body tr.plrow.open>td:nth-of-type(4)::before{content:'User price'}html body tr.plrow.open>td:nth-of-type(5)::before{content:'Key source'}"
- "html body tr.plrow.open>td:nth-of-type(n+3):nth-of-type(-n+5)::before{display:block;font-size:11px;opacity:.65;margin-bottom:3px}"
- "html body tr.plrow.open>td input[name=price],html body tr.plrow.open>td input[name=user_price],html body tr.plrow.open>td select[name=mode]{width:100%!important}"
- "html body tr.plrow.open>td:nth-of-type(6){display:flex!important;gap:6px;flex-wrap:wrap;align-items:center}"
- "html body tr.plrow.open>td:nth-of-type(6) form{display:inline-flex!important}"
+ "html body tr.plrow.open>td:nth-of-type(3)::before{content:'Reseller price'}html body tr.plrow.open>td:nth-of-type(4)::before{content:'User price'}html body tr.plrow.open>td:nth-of-type(5)::before{content:'Pro price $'}html body tr.plrow.open>td:nth-of-type(6)::before{content:'Key source'}"
+ "html body tr.plrow.open>td:nth-of-type(n+3):nth-of-type(-n+6)::before{display:block;font-size:11px;opacity:.65;margin-bottom:3px}"
+ "html body tr.plrow.open>td input[name=price],html body tr.plrow.open>td input[name=user_price],html body tr.plrow.open>td input[name=pro_usd],html body tr.plrow.open>td select[name=mode]{width:100%!important}"
+ "html body tr.plrow.open>td:nth-of-type(7){display:flex!important;gap:6px;flex-wrap:wrap;align-items:center}"
+ "html body tr.plrow.open>td:nth-of-type(7) form{display:inline-flex!important}"
  "html body .psum{flex:0 0 100%;display:flex;align-items:center;gap:7px;flex-wrap:wrap;cursor:pointer;font-size:12px}"
  "html body .psum .d{font-weight:600;font-size:13px;padding:3px 10px;border-radius:20px;background:rgba(139,92,246,.16);color:var(--tx)}"
  "html body .psum .p{color:var(--mu)}html body .psum .p b{color:var(--tx);font-weight:600!important}"
@@ -6843,6 +6950,9 @@ def unlimited_page():
 @reseller_required
 def unlimited_buy():
     r = request.r
+    if r["role"] == "pro":
+        flash("Unlimited offers are priced in rupees and are not available to Pro (USD) accounts.", "err")
+        return redirect("/unlimited")
     oid = int(num(request.form.get("offer_id")))
     o = q("SELECT o.*, p.name pname FROM unl_offers o JOIN products p ON p.id=o.product_id WHERE o.id=? AND COALESCE(p.hidden,0)=0", (oid,), one=True)
     if not o or not unl_offer_visible(o, r["id"], _unl_scope_ids(oid)):
@@ -7177,6 +7287,8 @@ adminai.setup(app, q=q, db=db, get_setting=get_setting, set_setting=set_setting,
 TEMPLATES["abase.html"] = TEMPLATES["abase.html"].replace('<a href="/admin/vsh"',
     '<a href="/admin/ai-log" class="{{\'on\' if page==\'ailog\'}}">Admin AI</a><a href="/admin/vsh"', 1)
 
+prousd.H["clear"] = _SET_CACHE.clear
+prousd.setup(app, q=q, db_path=DB, admin_required=admin_required, reseller_only=reseller_only, templates=TEMPLATES)
 import adminmenu
 import protools  # noqa: E402
 protools.init(app, TEMPLATES, q, get_setting, set_setting, admin_required, user_price_of)

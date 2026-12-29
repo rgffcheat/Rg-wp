@@ -78,7 +78,7 @@ for k in T:
 
 # ================================================================ reseller / user sidebar
 sub("rbase.html", "<span class=tile>{{ic('crown',22)}}</span><div><b class=logo>{{BRAND}}</b><div class=mu>{{r.username}}</div></div>",
-    "<span class=tile>{{brand_mark('crown',22)}}</span><div><b class=logo>{{BRAND}}</b><div class=mu>{{r.username}} &middot; {{'User' if r.role=='user' else 'Reseller'}}</div></div>")
+    "<span class=tile>{{brand_mark('crown',22)}}</span><div><b class=logo>{{BRAND}}</b><div class=mu>{{r.username}} &middot; {{'User' if r.role=='user' else ('Pro Reseller' if r.role=='pro' else 'Reseller')}}</div></div>")
 sub("rbase.html", """<a href="/bot-make" class="{{'on' if page=='botmake'}}">{{ic('bot')}} Bot Make</a>
 <a href="/security" class="{{'on' if page=='security'}}">{{ic('shield2')}} Security</a>""",
     """<a href="/bot-make" class="{{'on' if page=='botmake'}}">{{ic('bot')}} Bot Make</a>
@@ -167,7 +167,7 @@ T["admin_resellers.html"] = r"""{% extends 'abase.html' %}{% block c %}<h2>Resel
 <input name=credit type=number step=any value=0 placeholder="Starting credit" style="width:140px"><input name=tg_chat placeholder="Telegram Chat ID (resellers, optional)" inputmode=numeric style="width:230px"><button>Create</button></form>
 <p class=hint>Users can also sign up themselves from the login page (Create New Account). Users see the USER price, resellers the RESELLER price.</p></div>
 <div class="card tw"><table><tr><th>{{'User' if show=='user' else 'Reseller'}}</th><th>Balance</th><th>Keys</th>{% if show!='user' %}<th>Telegram</th>{% endif %}<th>Status</th><th></th></tr>
-{% for x in rows %}<tr><td>{{x.username}}</td><td>{{x.balance|cur}}</td><td>{{x.kc}}</td>{% if show!='user' %}<td>{% if x.tg_chat %}<span class="pill a">Linked</span> <span class=mu>{{x.tg_chat}}</span>{% else %}<span class="pill e">Not linked</span><form class=row method=post action="/admin/reseller/{{x.id}}" style="margin-top:6px;flex-wrap:nowrap"><input type=hidden name=action value=tg><input name=tg_chat list=seenids placeholder="Chat ID" inputmode=numeric style="width:130px"><button class=g>Link</button></form>{% endif %}</td>{% endif %}<td>{% if x.active %}<span class="pill a">Active</span>{% else %}<span class="pill e">Disabled</span>{% endif %}</td>
+{% for x in rows %}<tr><td>{{x.username}}</td><td>{{x.display_balance}}</td><td>{{x.kc}}</td>{% if show!='user' %}<td>{% if x.tg_chat %}<span class="pill a">Linked</span> <span class=mu>{{x.tg_chat}}</span>{% else %}<span class="pill e">Not linked</span><form class=row method=post action="/admin/reseller/{{x.id}}" style="margin-top:6px;flex-wrap:nowrap"><input type=hidden name=action value=tg><input name=tg_chat list=seenids placeholder="Chat ID" inputmode=numeric style="width:130px"><button class=g>Link</button></form>{% endif %}</td>{% endif %}<td>{% if x.active %}<span class="pill a">Active</span>{% else %}<span class="pill e">Disabled</span>{% endif %}</td>
 <td><a class=btn href="/admin/reseller/{{x.id}}">Manage</a></td></tr>{% else %}<tr><td colspan=6>None yet</td></tr>{% endfor %}</table></div>
 {% if show!='user' %}<datalist id=seenids>{% for s in seen %}<option value="{{s.chat_id}}">{{s.name}} {{s.username}}</option>{% endfor %}</datalist>{% if seen %}<div class=card><h3>Pressed /start in the bot (not linked yet)</h3>{% for s in seen %}<span class="pill p" style="margin:2px">{{s.name or "?"}}{% if s.username %} @{{s.username}}{% endif %} &middot; {{s.chat_id}}</span>{% endfor %}<p class=hint>Type or pick the Chat ID in the reseller row above and press Link. A test message is sent to confirm.</p></div>{% endif %}{% endif %}{% endblock %}"""
 
@@ -177,7 +177,7 @@ sub("admin_reseller.html", '<div class=card><h3>Change Password</h3>', "{% endif
 sub("admin_reseller.html", '<div class=card><h3>Custom Prices</h3>', "{% if r.role!='user' %}<div class=card><h3>Custom Prices</h3>")
 sub("admin_reseller.html", "<button class=g style=\"margin-top:10px\">Save Prices</button></form></div>",
     "<button class=g style=\"margin-top:10px\">Save Prices</button></form></div>{% else %}<div class=card><h3>Price</h3><p class=mu>This is a <b>User</b> account: it always pays the USER price of each plan (set in Products).</p></div>{% endif %}")
-sub("admin_reseller.html", "<h2>{{r.username}} <span class=mu>", "<h2>{{r.username}} <span class=\"pill {{'c' if r.role=='user' else 'p'}}\">{{'USER' if r.role=='user' else 'RESELLER'}}</span> <span class=mu>")
+sub("admin_reseller.html", "<h2>{{r.username}} <span class=mu>", "<h2>{{r.username}} <span class=\"pill {{'c' if r.role=='user' else 'p'}}\">{{'USER' if r.role=='user' else ('PRO RESELLER' if r.role=='pro' else 'RESELLER')}}</span> <span class=mu>")
 
 # admin products: user price column + old API marker
 sub("admin_products.html", "<th>ID</th><th>Time</th><th>Price</th>", "<th>ID</th><th>Time</th><th>Reseller price</th><th>User price</th>")

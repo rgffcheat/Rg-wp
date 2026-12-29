@@ -2,7 +2,7 @@
 import re
 from flask import request, redirect, flash, render_template
 
-PAGE = """{% extends 'abase.html' %}{% block c %}<h2>{{ic('crown',24)}} Pro &amp; Channel</h2>
+PAGE = """{% extends 'abase.html' %}{% block c %}<h2>{{ic('crown',24)}} Channel &amp; Users</h2>
 <div class=card><h3>All Updates channel <span class="pill {{'a' if on else 'e'}}">{{'ON' if on else 'OFF'}}</span></h3>
 <form method=post><input type=hidden name=action value=channel>
 <input name=link value="{{link}}" placeholder="https://t.me/yourchannel" autocapitalize=off style="width:100%">
@@ -12,11 +12,7 @@ PAGE = """{% extends 'abase.html' %}{% block c %}<h2>{{ic('crown',24)}} Pro &amp
 <div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:10px">
 <form method=post onsubmit="return confirm('Make ALL users resellers?')"><input type=hidden name=action value=all_up><button class=g>Make all users Reseller</button></form>
 <form method=post onsubmit="return confirm('Turn them back into users?')"><input type=hidden name=action value=all_back><button class=r>Turn them back into Users</button></form></div></div>
-<div class=card><h3>Pro Reseller prices</h3><div class=mu>Empty = automatic (as before). To make someone PRO, press the PRO button next to the reseller on the Resellers page.</div></div>
-{% for p in prods %}<details class=card><summary><b>{{p.name}}</b></summary><form method=post><input type=hidden name=action value=prices>
-{% for pl in p.plans %}<div style="margin-top:12px"><b>{{pl.name}}</b><div class=mu>User {{CURRENCY}}{{pl.u|money}} &middot; Reseller {{CURRENCY}}{{pl.price|money}}</div>
-<input name="pro_{{pl.id}}" value="{{pl.pro_price if pl.pro_price else ''}}" inputmode=decimal placeholder="Pro Reseller price" style="width:100%"></div>{% endfor %}
-<button class=g style="margin-top:12px">Save prices</button></form></details>{% endfor %}{% endblock %}"""
+{% endblock %}"""
 
 BANNER = """{% if channel_link() %}<a href="{{channel_link()}}" target="_blank" rel="noopener" class=card style="display:flex;align-items:center;gap:12px;padding:12px 16px;margin:12px 0;color:var(--tx);text-decoration:none;border:1px solid var(--ac)">
 <span style="font-size:24px">&#128226;</span><span style="flex:1;min-width:0"><b>All Updates Channel</b><br><small class=mu>Get files and new updates</small></span><span class="pill p">Join</span></a>{% endif %}"""
@@ -61,20 +57,6 @@ def init(app, T, q, get_setting, set_setting, admin_required, user_price_of):
             elif a == "all_back":
                 q("UPDATE resellers SET role='user', bulk_up=0 WHERE bulk_up=1 AND role='reseller'", commit=True)
                 flash("They are users again. Old resellers are unchanged.", "ok")
-            elif a == "prices":
-                bad = 0
-                for k, v in f.items():
-                    if not re.fullmatch(r"pro_\d+", k):
-                        continue
-                    try:
-                        price = float(v.strip() or 0)
-                        if not 0 <= price < 10**7:
-                            raise ValueError
-                    except ValueError:
-                        bad += 1
-                        continue
-                    q("UPDATE plans SET pro_price=? WHERE id=?", (price, int(k[4:])), commit=True)
-                flash("Some prices were not numbers and were skipped" if bad else "Pro prices saved", "err" if bad else "ok")
             return redirect("/admin/tools")
         prods = []
         for p in q("SELECT id,name FROM products ORDER BY name"):

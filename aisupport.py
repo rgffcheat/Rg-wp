@@ -85,7 +85,7 @@ def setup(app, *, q, get_setting, set_setting, user_required, admin_required, ca
     def tool(name, args, r):
         rid = r["id"]
         if name == "my_account":
-            return {"username": r["username"], "type": r["role"] or "reseller", "balance_inr": r["balance"]}
+            return {"username": r["username"], "type": r["role"] or "reseller", ("balance_usd" if r["role"] == "pro" else "balance_inr"): r["balance"]}
         if name == "my_payments":
             return {"payments": [{"order_id": x["order_id"], "amount": x["amount"], "status": "expired" if x["status"] == "pending" and x["deadline"] < time.time() else x["status"],
                                   "purpose": x["purpose"], "time": when(x["created"])} for x in q("SELECT * FROM topups WHERE reseller_id=? ORDER BY id DESC LIMIT 8", (rid,))]}

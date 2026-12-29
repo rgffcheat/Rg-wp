@@ -7,8 +7,8 @@ GROUPS = [
                          ("keys", "Sold Keys", "Keys already sold")]),
     ("Prices", [("price-control", "Price Control", ""), ("bulk-price", "Bulk Price %", "Change many prices by percent"),
                 ("auto-price", "Auto Price", "Prices set automatically")]),
-    ("People", [("resellers", "Resellers", "Balance, ban, manage"), ("subs", "Sub-Resellers", "Resellers under resellers"),
-                ("users", "Users", "Your customers"), ("tools", "Pro & Channel", "Pro prices, all users reseller, channel link"), ("unlimited", "Unlimited", "Unlimited passes"), ("feedback", "Feedback", "Messages from people")]),
+    ("People", [("resellers", "Resellers", "Balance, ban, manage"), ("pro-usd", "Pro Reseller USD Settings", "USD rate, product prices and deposit limits"), ("subs", "Sub-Resellers", "Resellers under resellers"),
+                ("users", "Users", "Your customers"), ("tools", "Channel & Users", "All users reseller, channel link"), ("unlimited", "Unlimited", "Unlimited passes"), ("feedback", "Feedback", "Messages from people")]),
     ("API Connections", [("main-api", "Tahir API", "Connect and import"), ("vsh", "VIP Seller Hub", "Connect and import"),
                          ("lic", "License API", "Connect and import"), ("elite", "Elite API", "Connect"), ("reset-system", "Reset System", "Key reset APIs")]),
     ("Payment & Bots", [("gateway", "Gateway", "Payment settings"), ("telegram", "Telegram", "Telegram bot"), ("bots", "Bots", "")]),
@@ -17,7 +17,7 @@ GROUPS = [
                   ("devices", "Devices", "Logged-in devices")]),
     ("Website Settings", [("branding", "Logo & Theme", "Look of the site"), ("music", "Music", ""),
                           ("backup", "Backup", "Save or restore data")]),
-    ("Maintenance", [("pro", "Maintenance", "Close the site, dollar rate, low balance alert")]),
+    ("Maintenance", [("pro", "Maintenance", "Close the site, API dollar rate, low balance alert")]),
 ]
 
 CSS = ("<style>.adr{gap:2px}.adr>*{flex-shrink:0}.agh{margin:14px 4px 4px;font-size:11px;font-weight:800;letter-spacing:.1em;text-transform:uppercase;color:var(--ac)}"
@@ -50,7 +50,7 @@ PRO = ("<style>.wrap h2{display:flex;align-items:center;gap:10px;font-size:23px;
        ".plans tr.plrow td:nth-of-type(1){width:100%;font-size:12px;opacity:.6}.plans tr.plrow td:nth-of-type(1)::before{content:'Plan ID '}"
        ".plans tr.plrow td:nth-of-type(2),.plans tr.plrow td:nth-of-type(5),.plans tr.plrow td:nth-of-type(6){width:100%}"
        ".plans tr.plrow td:nth-of-type(3),.plans tr.plrow td:nth-of-type(4){flex:1;min-width:0}"
-       ".plans td:nth-of-type(3)::before{content:'Reseller price'}.plans td:nth-of-type(4)::before{content:'User price'}.plans td:nth-of-type(5)::before{content:'Key source'}"
+       ".plans td:nth-of-type(3)::before{content:'Reseller price (₹)'}.plans td:nth-of-type(4)::before{content:'User price (₹)'}.plans td:nth-of-type(5)::before{content:'Pro price ($)'}.plans td:nth-of-type(6)::before{content:'Key source'}"
        ".plans td:nth-of-type(n+3):nth-of-type(-n+5)::before{display:block;font-size:11px;opacity:.7;margin-bottom:4px}"
        ".plans tr.plrow td:nth-of-type(3) input,.plans tr.plrow td:nth-of-type(4) input,.plans tr.plrow td:nth-of-type(5) select{width:100%!important}}</style>")
 
@@ -81,11 +81,9 @@ names.forEach(function(x){var b=document.createElement('button');b.type='button'
 h.after(bar);show(tab)})();</script>"""
 
 # Resellers page: Pro Reseller button beside every main reseller + the Pro price
-PROBTN = """{% if kind!='user' and not x.parent_id %}<form method=post action="/admin/account/{{x.id}}/{{'unpro' if x.role=='pro' else 'pro'}}" style="display:inline"><input type=hidden name=next value="{{base}}?st={{st}}"><button class="{{'g' if x.role=='pro' else 'o'}}">{{'Remove Pro' if x.role=='pro' else 'Make Pro Reseller'}}</button></form>{% endif %}
+PROBTN = """{% if not x.parent_id %}<form method=post action="/admin/account/{{x.id}}/{{'unpro' if x.role=='pro' else 'pro'}}" style="display:inline"><input type=hidden name=next value="{{base}}?st={{st}}"><button class="{{'g' if x.role=='pro' else 'o'}}">{{'Remove Pro' if x.role=='pro' else 'Make Pro Reseller'}}</button></form>{% endif %}
 """
-PROCARD = """{% if kind!='user' %}<div class=card><h3>Pro Reseller price (added on the provider cost, Rs)</h3><form method=post action="/admin/pro" class=row><input type=hidden name=a value=price>
-<label>Day plans <input name=day type=number step=any min=0 value="{{pro_day}}" style="width:90px"></label>
-<label>Hour plans <input name=hour type=number step=any min=0 value="{{pro_hour}}" style="width:90px"></label><button>Save</button></form></div>{% endif %}
+PROCARD = """{% if kind!='user' %}<div class=card><a class=btn href="/admin/pro-usd">Pro USD: exchange rate and prices</a></div>{% endif %}
 """
 
 
@@ -128,7 +126,7 @@ def organize(T):
     manage = '<a class=btn href="/admin/reseller/{{x.id}}">Manage</a>\n'
     if manage in acc:
         acc = acc.replace(manage, manage + PROBTN, 1)
-        acc = acc.replace("<td>{{x.username}}</td>", "<td>{{x.username}}{% if x.role=='pro' %} <span class=\"pill p\">PRO</span>{% endif %}</td>", 1)
+        acc = acc.replace("<td>{{x.username}}</td>", "<td>{{x.username}}{% if x.role=='pro' %} <span class=\"pill p\">PRO ${{'%.2f'|format(x.usd_balance)}}</span> <a href=\"/admin/pro-usd?rid={{x.id}}\">USD prices</a>{% endif %}</td>", 1)
         end = acc.rfind("{% endblock %}")
         T["admin_accounts.html"] = acc[:end] + PROCARD + acc[end:]
     home = T.get("admin_home.html", "")

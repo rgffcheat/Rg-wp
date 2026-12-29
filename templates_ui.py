@@ -232,7 +232,7 @@ T["generate.html"] = """{% extends 'rbase.html' %}{% block c %}<h2>{{ic('key',24
 
 T["history.html"] = """{% extends 'rbase.html' %}{% block c %}<h2>{{ic('history',24)}} History</h2><div class="card tw"><table>
 <tr><th>Key</th><th>Product / Plan</th><th>Price</th><th>Created</th><th>Expires</th><th>Status</th></tr>
-{% for x in rows %}<tr><td><code>{{x.key}}</code></td><td>{{x.product_name}}<br><span class=mu>{{x.plan_name}}</span></td><td>{{x.price|cur}}</td>
+{% for x in rows %}<tr><td><code>{{x.key}}</code></td><td>{{x.product_name}}<br><span class=mu>{{x.plan_name}}</span></td><td>{{x|paid}}</td>
 <td>{{x.created|dt}}</td><td>{{x.expires|dt}}</td><td>{% if x.expires>now %}<span class="pill a">Active</span>{% else %}<span class="pill e">Expired</span>{% endif %}</td></tr>
 {% else %}<tr><td colspan=6>No keys generated yet.</td></tr>{% endfor %}</table></div>{% endblock %}"""
 
@@ -270,7 +270,7 @@ T["admin_home.html"] = """{% extends 'abase.html' %}{% block c %}<h2>Overview</h
 <div class=stat><span class=mu>Keys Sold</span><b>{{st.keys}}</b></div><div class=stat><span class=mu>Revenue</span><b>{{st.revenue|cur}}</b></div>
 <div class=stat><span class=mu>Credit Outstanding</span><b>{{st.credit|cur}}</b></div></div>
 <div class="card tw"><h3>Recent Sales</h3><table><tr><th>Reseller</th><th>Product</th><th>Plan</th><th>Price</th><th>Time</th></tr>
-{% for x in recent %}<tr><td>{{x.username}}</td><td>{{x.product_name}}</td><td>{{x.plan_name}}</td><td>{{x.price|cur}}</td><td>{{x.created|dt}}</td></tr>
+{% for x in recent %}<tr><td>{{x.username}}</td><td>{{x.product_name}}</td><td>{{x.plan_name}}</td><td>{{x|paid}}</td><td>{{x.created|dt}}</td></tr>
 {% else %}<tr><td colspan=5>No sales yet</td></tr>{% endfor %}</table></div>{% endblock %}"""
 
 T["admin_products.html"] = """{% extends 'abase.html' %}{% block c %}<h2>Products &amp; Plans</h2>
@@ -316,7 +316,7 @@ T["admin_plan_api.html"] = """{% extends 'abase.html' %}{% block c %}<a href="/a
 
 T["admin_keys.html"] = """{% extends 'abase.html' %}{% block c %}<h2>Sold Keys</h2><div class="card tw"><table>
 <tr><th>Reseller</th><th>Key</th><th>Product / Plan</th><th>Price</th><th>Via</th><th>Created</th><th>Status</th></tr>
-{% for x in rows %}<tr><td>{{x.username}}</td><td><code>{{x.key}}</code></td><td>{{x.product_name}}<br><span class=mu>{{x.plan_name}}</span></td><td>{{x.price|cur}}</td><td>{{x.via}}</td><td>{{x.created|dt}}</td>
+{% for x in rows %}<tr><td>{{x.username}}</td><td><code>{{x.key}}</code></td><td>{{x.product_name}}<br><span class=mu>{{x.plan_name}}</span></td><td>{{x|paid}}</td><td>{{x.via}}</td><td>{{x.created|dt}}</td>
 <td>{% if x.expires>now %}<span class="pill a">Active</span>{% else %}<span class="pill e">Expired</span>{% endif %}</td></tr>
 {% else %}<tr><td colspan=7>No keys sold yet.</td></tr>{% endfor %}</table></div>{% endblock %}"""
 

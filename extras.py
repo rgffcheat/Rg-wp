@@ -24,24 +24,6 @@ def maint_page():
             "<div><div style='font-size:64px'>&#128736;</div><h1>Under Maintenance</h1><p>%s</p></div>" % escape(msg)), 503
 
 
-def pro_price(pl):
-    """Your own Pro price (Admin > Pro & Channel) if set, else: provider cost + Rs 1 (day plans) or + Rs 0 (hour plans). No known cost -> normal reseller price."""
-    try:
-        own = float(pl["pro_price"] or 0)
-    except (KeyError, IndexError, TypeError, ValueError):
-        own = 0
-    if own > 0:
-        return own
-    try:
-        cost, hours = float(pl["cost"] or 0), int(pl["hours"] or 0)
-    except (KeyError, IndexError, TypeError, ValueError):
-        return pl["price"]
-    if cost <= 0:
-        return pl["price"]
-    key, dflt = ("pro_add_hour", "0") if hours > 0 else ("pro_add_day", "1")
-    return round(cost + float(H["get_setting"](key, dflt)), 2)
-
-
 PROTECT = """<style>body{-webkit-user-select:none;user-select:none;-webkit-touch-callout:none}input,textarea{-webkit-user-select:text;user-select:text}
 #pwm{position:fixed;inset:0;pointer-events:none;z-index:99990;overflow:hidden;opacity:.13;color:#fff;mix-blend-mode:difference;font:bold 14px sans-serif;display:flex;flex-wrap:wrap;align-content:space-around;justify-content:space-around}
 #pwm span{transform:rotate(-28deg);padding:38px 14px;white-space:nowrap}
@@ -60,7 +42,7 @@ PAGE = """{% extends 'abase.html' %}{% block c %}<h2>Maintenance</h2>
 <div class=card><h3>Maintenance mode: {{'ON' if on else 'OFF'}}</h3><form method=post><input type=hidden name=a value=maint>
 <input name=msg value="{{msg}}" placeholder="Message shown to visitors" style="width:100%">
 <p><button name=on value=1>Turn ON</button> <button name=on value=0 class=g>Turn OFF</button></p></form></div>
-<div class=card><h3>Dollar rate (Rs for 1 USD)</h3><form method=post class=row><input type=hidden name=a value=rate>
+<div class=card><h3>Supplier API dollar rate (not for Pro Resellers)</h3><form method=post class=row><input type=hidden name=a value=rate>
 <label>Tahir <input name=tahir type=number step=any min=0.01 value="{{rt}}" style="width:90px"></label>
 <label>VIP Seller Hub <input name=vsh type=number step=any min=0.01 value="{{rv}}" style="width:90px"></label>
 <label>License API <input name=lic type=number step=any min=0.01 value="{{rl}}" style="width:90px"></label><button>Save &amp; update prices</button></form>
@@ -141,12 +123,6 @@ def setup(app, q, get_setting, set_setting, admin_required, api_enabled, status,
             if f.get("a") == "maint":
                 set_setting("maint_msg", f.get("msg", "").strip()[:300])
                 set_setting("maint_on", "1" if f.get("on") == "1" else "0")
-            elif f.get("a") == "price":
-                for key, name in (("pro_add_day", "day"), ("pro_add_hour", "hour")):
-                    try:
-                        set_setting(key, "%g" % max(float(f.get(name, "")), 0))
-                    except ValueError:
-                        pass
             elif f.get("a") == "rate":
                 for name in ("tahir", "vsh", "lic"):
                     try:
@@ -168,10 +144,8 @@ def setup(app, q, get_setting, set_setting, admin_required, api_enabled, status,
                     set_setting("low_wallet_lic", "0")
                 except ValueError:
                     pass
-            elif f.get("a") == "role" and f.get("role") in ("pro", "reseller"):
-                q("UPDATE resellers SET role=?, otp_on=1 WHERE id=? AND deleted=0", (f["role"], f.get("id")), commit=True)
             flash("Saved", "ok")
-            return redirect("/admin/resellers" if f.get("a") == "price" else "/admin/pro")
+            return redirect("/admin/pro")
         return render_template_string(
             PAGE, page="pro", title="Maintenance", on=maint_on(), msg=get_setting("maint_msg", ""),
             day=get_setting("pro_add_day", "1"), hour=get_setting("pro_add_hour", "0"),

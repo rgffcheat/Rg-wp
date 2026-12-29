@@ -26,7 +26,7 @@ T["admin_accounts.html"] = r"""{% extends 'abase.html' %}{% block c %}<h2>{{'Use
 {% if kind=='user' %}<p class=hint>Users can also sign up themselves from the login page. Users see the USER price. They never appear in the Resellers page.</p>{% endif %}</div>{% endif %}
 <form class=row method=get action="{{base}}" style="margin:8px 0"><input type=hidden name=st value="{{st}}"><input name=q value="{{sq}}" placeholder="Search username" style="flex:1;min-width:140px"><button>Search</button></form>
 <div class="card tw"><table><tr><th>{{'User' if kind=='user' else 'Reseller'}}</th><th>Balance</th><th>Keys</th>{% if kind!='user' %}<th>Telegram</th>{% endif %}<th>Status</th><th></th></tr>
-{% for x in rows %}<tr><td>{{x.username}}</td><td>{{x.balance|cur}}</td><td>{{x.kc}}</td>
+{% for x in rows %}<tr><td>{{x.username}}{% if x.role=='pro' %} <span class="pill p">PRO USD</span>{% endif %}</td><td>{{x.display_balance}}</td><td>{{x.kc}}</td>
 {% if kind!='user' %}<td>{% if x.tg_chat %}<span class="pill a">Linked</span> <span class=mu>{{x.tg_chat}}</span>{% else %}<span class="pill e">Not linked</span><form class=row method=post action="/admin/reseller/{{x.id}}" style="margin-top:6px;flex-wrap:nowrap"><input type=hidden name=action value=tg><input name=tg_chat list=seenids placeholder="Chat ID" inputmode=numeric style="width:130px"><button class=g>Link</button></form>{% endif %}</td>{% endif %}
 <td>{% if x.deleted %}<span class="pill e">Deleted</span>{% elif x.active %}<span class="pill a">Active</span>{% else %}<span class="pill e">Banned</span>{% endif %}</td>
 <td style="white-space:nowrap">
@@ -159,7 +159,7 @@ T["admin_gateway.html"] = r"""{% extends 'abase.html' %}{% block c %}<h2>{{ic('q
 <div style="background:#fff;padding:12px;border-radius:12px;max-width:260px">{% if test.svg %}{{test.svg}}{% elif test.img %}<img src="{{test.img}}" style="width:100%">{% endif %}</div>
 {% else %}<div class="flash err">Failed: {{test.msg}}</div>{% endif %}</div>{% endif %}
 <div class="card tw"><h3>Recent payments</h3><table><tr><th>User</th><th>Amount</th><th>For</th><th>Gateway</th><th>Status</th><th>Ref</th><th>Time</th></tr>
-{% for t in tops %}<tr><td>{{t.username}}</td><td>{{t.amount|cur}}</td><td>{{'Full Reseller Upgrade' if t.purpose=='upgrade' else 'Balance'}}</td><td>{{'Paytm' if t.provider=='zyvo' else 'Fampay'}}</td><td>{{t.status}}</td><td>{{t.utr or ''}}</td><td>{{t.created|dt}}</td></tr>{% else %}<tr><td colspan=7>None yet</td></tr>{% endfor %}</table></div>{% endblock %}"""
+{% for t in tops %}<tr><td>{{t.username}}</td><td>{{t|top}}</td><td>{{'Full Reseller Upgrade' if t.purpose=='upgrade' else 'Balance'}}</td><td>{{'Paytm' if t.provider=='zyvo' else 'Fampay'}}</td><td>{{t.status}}</td><td>{{t.utr or ''}}</td><td>{{t.created|dt}}</td></tr>{% else %}<tr><td colspan=7>None yet</td></tr>{% endfor %}</table></div>{% endblock %}"""
 
 # ---- admin products: logo / premium emoji per product
 sub("admin_products.html", """<h3>{{x.p.name}}</h3>""",

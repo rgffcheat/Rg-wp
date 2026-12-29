@@ -192,7 +192,7 @@ T["generate.html"] = r"""{% extends 'rbase.html' %}{% block c %}
 <textarea id=out readonly style="min-height:130px;margin-top:8px"></textarea>
 <div class=two><button id=cpall>{{ic('copy',18)}} Copy all</button><a class="btn o" href="/history" style="text-align:center;border:1px solid var(--bd);background:none;box-shadow:none">{{ic('history',18)}} History</a></div></div>
 <script>
-const C={{cat|tojson}},CU='{{CURRENCY}}',$=i=>document.getElementById(i);let bal={{r.balance}};
+const C={{cat|tojson}},CU='{{MYCUR}}',$=i=>document.getElementById(i);let bal={{r.balance}};
 const sp=$('sp'),sl=$('sl'),qn=$('qn');
 C.forEach((p,i)=>sp.add(new Option(p.name,i)));
 function plan(){const p=C[sp.value];return p&&p.plans.find(x=>x.id==sl.value)}
@@ -242,31 +242,36 @@ document.getElementById('dl').onclick=async()=>{if(!pt.value)document.getElement
 T["wallet.html"] = r"""{% extends 'rbase.html' %}{% block c %}
 <h2 style="margin-top:14px">Add balance</h2><div class=mu>Choose an amount, then pay securely by UPI.</div>
 <div class=bal><small>AVAILABLE BALANCE</small><b>{{r.balance|cur}}</b><span style="color:rgba(255,255,255,.85)">Successful payments credit automatically after verification.</span></div>
+{% if r.role=='pro' and pro_fx %}<div class=card><b>USD deposit rate:</b> $1 = {{CURRENCY}}{{pro_fx|money}}. Minimum deposit: <b>${{'%.2f'|format(pro_min_usd)}}</b></div>{% endif %}
 {% if not ready %}<div class="flash err">Payments are not set up yet. Please contact admin.</div>{% endif %}
 <form class=card method=post action="/wallet/create"><h3>{{ic('qr',22)}} Select amount</h3>
-<div class=amts>{% for a in amts %}<button type=button class="amt {{'on' if a==500}}" data-a="{{a}}">{{CURRENCY}}{{a}}</button>{% endfor %}</div>
+<div class=amts>{% for a in amts %}<button type=button class="amt {{'on' if a==500}}" data-a="{{a}}">{{CURRENCY}}{{a}}{% if r.role=='pro' and pro_fx %}<small style="display:block">${{'%.2f'|format(a/pro_fx)}}</small>{% endif %}</button>{% endfor %}</div>
 <input type=hidden name=amount id=am value=500>
+{% if r.role=='pro' %}<hr><h3>Custom USD Deposit</h3><p class=mu>Enter the USD amount you want to receive. QR payment is generated for the converted INR amount.</p>
+<input name=usd_amount type=number step=0.01 min="{{pro_min_usd}}" placeholder="USD amount (e.g. 10)">
+<button class=genb type=submit name=custom_usd value=1>Continue with Custom USD</button>
+{% endif %}
 <button class=genb style="font-size:16px;letter-spacing:.06em" {{'disabled' if not ready}}>{{ic('qr',20)}} Continue with UPI</button></form>
 <script>document.querySelectorAll('.amt').forEach(b=>b.onclick=()=>{document.querySelectorAll('.amt').forEach(x=>x.classList.remove('on'));b.classList.add('on');document.getElementById('am').value=b.dataset.a})</script>
 {% if tops %}<div class=card><h3>{{ic('history',20)}} Recent top-ups</h3><div class=tw><table>
-{% for t in tops %}<tr><td>{{t.created|dt}}</td><td><b>{{t.amount|cur}}</b></td><td>{% if t.status=='paid' %}<span class="pill a">Paid</span>{% elif t.status=='pending' %}<a class="pill c" href="/wallet/pay/{{t.id}}">Pending</a>{% else %}<span class="pill e">Expired</span>{% endif %}</td></tr>{% endfor %}</table></div></div>{% endif %}{% endblock %}"""
+{% for t in tops %}<tr><td>{{t.created|dt}}</td><td><b>{{t|top}}</b></td><td>{% if t.status=='paid' %}<span class="pill a">Paid</span>{% elif t.status=='pending' %}<a class="pill c" href="/wallet/pay/{{t.id}}">Pending</a>{% else %}<span class="pill e">Expired</span>{% endif %}</td></tr>{% endfor %}</table></div></div>{% endif %}{% endblock %}"""
 
 T["wallet_pay.html"] = r"""{% extends 'rbase.html' %}{% block c %}
 <h2 style="margin-top:14px">Add wallet balance</h2><div class=mu>Pay by UPI; balance credits only after secure verification.</div>
 <a class="btn o" href="/wallet" style="margin:12px 0;background:none;border:1px solid var(--bd);box-shadow:none">Back to wallet</a>
-<div class=card style="text-align:center"><div class=mu style="text-align:left">Pending top-up<br>{{t.order_id}}</div><div style="font-size:38px;font-weight:800;text-align:left">{{CURRENCY}}{{t.amount|money}}</div>
+<div class=card style="text-align:center"><div class=mu style="text-align:left">Pending top-up<br>{{t.order_id}}</div>{% if r.role=='pro' and t.usd %}<div style="font-size:30px;font-weight:800;text-align:left">${{'%.2f'|format(t.usd)}} USD</div><div class=mu style="text-align:left">Pay {{CURRENCY}}{{t.amount|money}}</div>{% else %}<div style="font-size:38px;font-weight:800;text-align:left">{{CURRENCY}}{{t.amount|money}}</div>{% endif %}
 <div id=wait {{'hidden' if t.status!='pending'}}>
 <div class=qrbox><img src="{{t.qr_url}}" alt="UPI QR"></div>
-<div>Scan and pay <b>{{CURRENCY}}{{t.amount|money}}</b> to add it to your wallet.</div>
+<div>Scan and pay <b>{{CURRENCY}}{{t.amount|money}}</b> to add it to your wallet.{% if r.role=='pro' and t.usd %} You will receive <b>${{'%.2f'|format(t.usd)}} USD</b>.{% endif %}</div>
 {% if t.upi_id %}<div class=mu style="margin-top:6px">UPI ID: <code>{{t.upi_id}}</code></div>{% endif %}
 <div class=cd id=cd style="margin:10px 0">--:--</div>
 <a class=btn href="/wallet/qr/{{t.id}}" style="margin:6px 0">{{ic('download',18)}} Download QR</a>
 <p class=mu>Download the QR to pay from another device. Verification runs automatically for 5 minutes, even after you leave this page.</p></div>
-<div id=ok {{'hidden' if t.status!='paid'}}><div style="font-size:54px">✅</div><h3 style="justify-content:center">Payment successful</h3><div class=mu>{{CURRENCY}}{{t.amount|money}} added. New balance: <b id=nb style="color:#34d399">{{r.balance|cur}}</b></div>
+<div id=ok {{'hidden' if t.status!='paid'}}><div style="font-size:54px">✅</div><h3 style="justify-content:center">Payment successful</h3><div class=mu>{% if r.role=='pro' and t.usd %}${{'%.2f'|format(t.usd)}} USD added.{% else %}{{CURRENCY}}{{t.amount|money}} added.{% endif %} New balance: <b id=nb style="color:#34d399">{{r.balance|cur}}</b></div>
 <a class=btn href="/generate" style="margin-top:12px">{{ic('bolt',18)}} Generate keys</a></div>
 <div id=ex {{'hidden' if t.status!='expired'}}><h3 style="justify-content:center">QR expired</h3><div class=mu>If you already paid, it is still checked for a while. Otherwise create a new QR.</div><a class=btn href="/wallet" style="margin-top:12px">New payment</a></div></div>
 <script>
-let left={{left}};const $=i=>document.getElementById(i),CU='{{CURRENCY}}';
+let left={{left}};const $=i=>document.getElementById(i),CU='{{MYCUR}}';
 function show(s,b){if(s==='paid'){$('wait').hidden=true;$('ex').hidden=true;$('ok').hidden=false;$('nb').textContent=CU+(Math.round(b*100)/100);const e=$('sbal');if(e)e.textContent=CU+(Math.round(b*100)/100);clearInterval(T1);clearInterval(T2)}else if(s==='expired'){$('wait').hidden=true;$('ex').hidden=false}}
 function tick(){if(left>0)left--;const m=Math.floor(left/60),s=left%60;$('cd').textContent=String(m).padStart(2,'0')+':'+String(s).padStart(2,'0')}
 async function poll(){try{const j=await(await fetch('/wallet/status/{{t.id}}')).json();show(j.status,j.balance)}catch(e){}}
@@ -295,7 +300,7 @@ T["admin_gateway.html"] = r"""{% extends 'abase.html' %}{% block c %}<h2>{{ic('q
 {% if test %}{% if test.ok %}<div class="flash ok">QR created successfully. Order {{test.order}}{% if test.upi %} &middot; UPI {{test.upi}}{% endif %}</div><div style="background:#fff;padding:12px;border-radius:12px;max-width:230px"><img src="{{test.qr}}" style="width:100%"></div>
 {% else %}<div class="flash err">Failed: {{test.msg}}</div>{% endif %}{% endif %}</div>
 <div class="card tw"><h3>Recent top-ups</h3><table><tr><th>Reseller</th><th>Amount</th><th>Status</th><th>UTR</th><th>Time</th></tr>
-{% for t in tops %}<tr><td>{{t.username}}</td><td>{{t.amount|cur}}</td><td>{{t.status}}</td><td>{{t.utr or ''}}</td><td>{{t.created|dt}}</td></tr>{% else %}<tr><td colspan=5>None yet</td></tr>{% endfor %}</table></div>{% endblock %}"""
+{% for t in tops %}<tr><td>{{t.username}}</td><td>{{t|top}}</td><td>{{t.status}}</td><td>{{t.utr or ''}}</td><td>{{t.created|dt}}</td></tr>{% else %}<tr><td colspan=5>None yet</td></tr>{% endfor %}</table></div>{% endblock %}"""
 
 T["admin_broadcast.html"] = r"""{% extends 'abase.html' %}{% block c %}<h2>{{ic('bell',24)}} Broadcast</h2>
 <div class=card><form method=post><input type=hidden name=action value=send>
@@ -544,7 +549,7 @@ T["admin_keys.html"] = r"""{% extends 'abase.html' %}{% block c %}<style>""" + S
  <div class=sk-key><code title="Tap to copy">{{x.key}}</code><button class=sk-cp data-copy-key="{{x.key}}">{{ic('copy',16)}} Copy</button></div>
  <div class=sk-m>
   <div class=full><small>PRODUCT / PLAN</small><b>{{x.product_name}}</b> <span class=pl>&middot; {{x.plan_name}}</span></div>
-  <div><small>PRICE</small><b>{{x.price|cur}}</b></div><div><small>VIA</small><b>{{(x.via or 'panel')|upper}}</b></div>
+  <div><small>PRICE</small><b>{{x|paid}}</b></div><div><small>VIA</small><b>{{(x.via or 'panel')|upper}}</b></div>
   <div class=full><small>CREATED</small><b>{{x.created|dt}}</b></div>
  </div>
 </div>
@@ -616,14 +621,14 @@ T["api.html"] = r"""{% extends 'rbase.html' %}{% block c %}<style>""" + API_CSS 
 
 <div class=card><h3>Your Credentials</h3>
 <p class=mu style="margin:6px 0 0">Server URL (public hosting link)</p><div class=dk><code>{{base}}</code><button class=o data-cp="{{base}}">{{ic('copy',15)}} Copy</button></div>
-<p class=mu style="margin:6px 0 0">API Token</p><div class=dk><code id=tok>{{r.api_key}}</code><button class=o data-cp="{{r.api_key}}">{{ic('copy',15)}} Copy</button></div>
+<p class=mu style="margin:6px 0 0">API Token</p><div class=dk><code id=tok>••••••••••••</code><button type=button class=o id=eye title="Show token"></button><button type=button class=o id=tcp>{{ic('copy',15)}} Copy</button></div>
 <div class=mu>Keep the token private. If it leaks, regenerate it &mdash; the old token stops working at once.</div>
 <form method=post onsubmit="return confirm('Old key will stop working. Continue?')" style="margin-top:10px"><button class=r>Regenerate API Key</button></form></div>
 
 <div class="card tl"><h3>{{ic('shield2',20)}} Connection tester</h3>
 <div class=mu>Try exactly what your bot will do. Nothing is bought here.</div>
 <p class=mu style="margin:10px 0 0">Server URL</p><input id=tu value="{{base}}" autocomplete=off>
-<p class=mu style="margin:0">API Token</p><input id=tk value="{{r.api_key}}" autocomplete=off>
+<p class=mu style="margin:0">API Token</p><input id=tk value="" placeholder="Paste your token, or show it above" autocomplete=off>
 <div class=tools><button class=g id=bc>{{ic('check',16)}} Connect</button><button class=o id=bb>{{ic('wallet',16)}} Check balance</button><button class=o id=bp>{{ic('box',16)}} Select products</button></div>
 <div class=res id=rs></div>
 <div id=pbox style="display:none">
@@ -645,7 +650,7 @@ T["api.html"] = r"""{% extends 'rbase.html' %}{% block c %}<style>""" + API_CSS 
 """ + _cb('GET {{base}}/api/v1/balance\n\n{"success": true, "username": "{{BRAND}}", "balance": 250.0, "currency": "INR"}') + r"""</div>
 
 <div class=card><h3><span class=mth>GET</span>3. Products, Plans &amp; Prices</h3>
-<p>Prices are <b>your</b> prices (custom price if admin set one). All amounts are INR.</p>
+<p>Prices are <b>your</b> prices (custom price if admin set one). All amounts are in your account currency (see the <code>currency</code> field: INR, or USD for Pro Resellers). Send an <code>Idempotency-Key</code> header on purchases to block duplicates.</p>
 """ + _cb('# all products\nGET {{base}}/api/v1/products\n\n# only selected products (comma separated product_id list)\nGET {{base}}/api/v1/products?ids=1,4,7\n\n# same thing with POST\nPOST {{base}}/api/v1/products\n{"product_ids": [1, 4, 7]}') + _cb('{"success": true, "currency": "INR", "count": 1, "missing_ids": [],\n "products": [{"product_id": 1, "name": "FALCON CHEAT ROOT",\n   "plans": [{"plan_id": 3, "name": "1 Day",  "days": 1, "price": 18.0, "currency": "INR", "available": true},\n             {"plan_id": 4, "name": "7 Days", "days": 7, "price": 50.0, "currency": "INR", "available": true}]}]}') + r"""
 <p class=mu><code>available</code> is <code>false</code> when a plan uses your own key stock and the stock is empty. <code>missing_ids</code> lists product ids you asked for that do not exist.<br>
 Tip: the bot should store <code>product_id</code> and <code>plan_id</code>. To refresh prices / new products call this endpoint again.</p></div>
@@ -718,12 +723,19 @@ document.addEventListener('click',function(e){
  var b=e.target.closest('[data-cp]');if(b){rgCopy(b.dataset.cp).then(function(){rgFlash(b,'Copied')});return}
  b=e.target.closest('[data-cp-next]');if(b){rgCopy(b.nextElementSibling.textContent).then(function(){rgFlash(b,'Copied')})}});
 var rs=document.getElementById('rs'),prods=[];
+var SVG='<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M2 12s3.5-7 10-7 10 7 10 7-3.5 7-10 7S2 12 2 12z"/><circle cx="12" cy="12" r="3"/>',shown=false,key='';
+var eye=document.getElementById('eye'),tok=document.getElementById('tok');
+function paint(){eye.innerHTML=SVG+(shown?'':'<path d="M3 3l18 18"/>')+'</svg>';eye.title=shown?'Hide token':'Show token';tok.textContent=shown?key:'\u2022\u2022\u2022\u2022\u2022\u2022\u2022\u2022\u2022\u2022\u2022\u2022';document.getElementById('tk').value=shown?key:''}
+function reveal(){return fetch('/api-docs/reveal',{method:'POST'}).then(function(r){if(!r.ok)throw new Error('reload the page and log in again');return r.json()}).then(function(d){return d.token})}
+eye.onclick=function(){if(shown){shown=false;key='';paint();return}reveal().then(function(t){key=t;shown=true;paint()}).catch(fail)};
+document.getElementById('tcp').addEventListener('click',function(){var b=this;reveal().then(function(t){return rgCopy(t)}).then(function(){rgFlash(b,'Copied')}).catch(fail)});
+paint();
 function say(ok,t){rs.className='res '+(ok?'ok':'no');rs.textContent=t}
 function api(path){var u=document.getElementById('tu').value.trim().replace(/\/+$/,''),k=document.getElementById('tk').value.trim();
  return fetch(u+path,{headers:{'X-API-Key':k}}).then(function(r){return r.json()})}
 function fail(e){say(false,'Not connected: '+(e&&e.message?e.message:'server not reachable'))}
-document.getElementById('bc').onclick=function(){api('/api/v1/connect').then(function(d){d.connected?say(true,'\u2705 Connect successful \u2014 '+d.username+' \u00b7 balance \u20b9'+d.balance):say(false,'\u274c Not connected \u2014 '+(d.message||d.error))}).catch(fail)};
-document.getElementById('bb').onclick=function(){api('/api/v1/balance').then(function(d){d.success?say(true,'\u2705 Balance: \u20b9'+d.balance+' ('+d.username+')'):say(false,'\u274c '+(d.message||d.error))}).catch(fail)};
+document.getElementById('bc').onclick=function(){api('/api/v1/connect').then(function(d){d.connected?say(true,'\u2705 Connect successful \u2014 '+d.username+' \u00b7 balance '+(d.currency==='USD'?'$':'\u20b9')+d.balance):say(false,'\u274c Not connected \u2014 '+(d.message||d.error))}).catch(fail)};
+document.getElementById('bb').onclick=function(){api('/api/v1/balance').then(function(d){d.success?say(true,'\u2705 Balance: '+(d.currency==='USD'?'$':'\u20b9')+d.balance+' ('+d.username+')'):say(false,'\u274c '+(d.message||d.error))}).catch(fail)};
 document.getElementById('bp').onclick=function(){api('/api/v1/products').then(function(d){
  if(!d.success){say(false,'\u274c '+(d.message||d.error));return}
  prods=d.products;say(true,'\u2705 '+prods.length+' products found. Tick the ones you want.');
@@ -732,7 +744,7 @@ document.getElementById('bp').onclick=function(){api('/api/v1/products').then(fu
   var l=document.createElement('label');l.className='h';var c=document.createElement('input');c.type='checkbox';c.value=p.product_id;c.checked=true;l.appendChild(c);
   l.appendChild(document.createTextNode(p.name+'  (ID '+p.product_id+')'));w.appendChild(l);
   var s=document.createElement('div');s.className='pls';
-  p.plans.forEach(function(x){var i=document.createElement('span');i.innerHTML='<b></b> ';i.firstChild.textContent=x.name;i.appendChild(document.createTextNode('\u20b9'+x.price+' \u00b7 plan '+x.plan_id+(x.available?'':' \u00b7 out of stock')));s.appendChild(i)});
+  p.plans.forEach(function(x){var i=document.createElement('span');i.innerHTML='<b></b> ';i.firstChild.textContent=x.name;i.appendChild(document.createTextNode((x.currency==='USD'?'$':'\u20b9')+x.price+' \u00b7 plan '+x.plan_id+(x.available?'':' \u00b7 out of stock')));s.appendChild(i)});
   w.appendChild(s);box.appendChild(w)});
  document.getElementById('pbox').style.display='block'}).catch(fail)};
 function sel(v){document.querySelectorAll('#plist input').forEach(function(c){c.checked=v})}

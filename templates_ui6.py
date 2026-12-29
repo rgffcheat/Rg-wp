@@ -45,7 +45,7 @@ T["admin_gateway.html"] = r"""{% extends 'abase.html' %}{% block c %}<h2>{{ic('q
 <div style="background:#fff;padding:12px;border-radius:12px;max-width:260px">{% if test.svg %}{{test.svg}}{% elif test.img %}<img src="{{test.img}}" style="width:100%">{% endif %}</div>
 {% else %}<div class="flash err">Failed: {{test.msg}}</div>{% endif %}</div>{% endif %}
 <div class="card tw"><h3>Recent payments</h3><table><tr><th>User</th><th>Amount</th><th>For</th><th>Gateway</th><th>Status</th><th>Ref</th><th>Time</th></tr>
-{% for t in tops %}<tr><td>{{t.username}}</td><td>{{t.amount|cur}}</td><td>{{'Full Reseller Upgrade' if t.purpose=='upgrade' else 'Balance'}}</td><td>{{'My gateway' if t.provider=='pgw' else ('Paytm (old)' if t.provider=='zyvo' else 'Fampay (old)')}}</td><td>{{t.status}}</td><td>{{t.utr or ''}}</td><td>{{t.created|dt}}</td></tr>{% else %}<tr><td colspan=7>None yet</td></tr>{% endfor %}</table></div>{% endblock %}"""
+{% for t in tops %}<tr><td>{{t.username}}</td><td>{{t|top}}</td><td>{{'Full Reseller Upgrade' if t.purpose=='upgrade' else 'Balance'}}</td><td>{{'My gateway' if t.provider=='pgw' else ('Paytm (old)' if t.provider=='zyvo' else 'Fampay (old)')}}</td><td>{{t.status}}</td><td>{{t.utr or ''}}</td><td>{{t.created|dt}}</td></tr>{% else %}<tr><td colspan=7>None yet</td></tr>{% endfor %}</table></div>{% endblock %}"""
 
 # ---- Admin > Products: rename + own order
 sub("admin_products.html", "<div class=card><h3>Add Product</h3>",

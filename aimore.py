@@ -90,7 +90,7 @@ def init(app, g):
         except Exception as e:
             print("[ai-buy] %s" % type(e).__name__)
             return jsonify(ok=False, a="Something went wrong. Check your history before trying again.")
-        return jsonify(ok=True, key=out["key"], a="Purchased: %s - %s\nBalance: Rs %s\nYour key:\n%s" % (out["product"], out["plan"], out["balance"], out["key"]))
+        return jsonify(ok=True, key=out["key"], a="Purchased: %s - %s\nBalance: %s\nYour key:\n%s" % (out["product"], out["plan"], out["balance"], out["key"]))
 
     @app.route("/admin/voice-broadcast", methods=["POST"])
     @g["admin_required"]

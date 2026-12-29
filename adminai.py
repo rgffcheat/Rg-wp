@@ -622,7 +622,7 @@ def setup(app, *, q, db, get_setting, set_setting, admin_required, esc, brand, n
 
     def e_change_balance(p):
         r = acct(p["rid"])
-        q("UPDATE resellers SET balance=MAX(balance+?,0) WHERE id=?", (p["amt"], r["id"]), commit=True)
+        q("UPDATE resellers SET balance=MAX(balance+?,0) WHERE id=? AND role!='pro'", (p["amt"], r["id"]), commit=True)
         after = q("SELECT balance FROM resellers WHERE id=?", (r["id"],), one=True)["balance"]
         set_undo({"k": "bal", "rid": r["id"], "delta": after - r["balance"]})
         if p["amt"] > 0:
@@ -798,7 +798,7 @@ def setup(app, *, q, db, get_setting, set_setting, admin_required, esc, brand, n
         u = json.loads(x["undo"])
         k = u["k"]
         if k == "bal":
-            q("UPDATE resellers SET balance=MAX(balance-?,0) WHERE id=?", (u["delta"], u["rid"]), commit=True)
+            q("UPDATE resellers SET balance=MAX(balance-?,0) WHERE id=? AND role!='pro'", (u["delta"], u["rid"]), commit=True)
         elif k == "acct":
             q("UPDATE resellers SET active=?, deleted=?, role=?, otp_on=? WHERE id=?", (u["active"], u["deleted"], u["role"], u["otp_on"], u["rid"]), commit=True)
         elif k == "plan":

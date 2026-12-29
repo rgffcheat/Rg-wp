@@ -365,7 +365,7 @@ _m = _m.replace("{% endfor %}{% endblock %}", """{% endfor %}
 <script>
 (function(){
 var bar=document.getElementById('bulkbar'),cnt=document.getElementById('bulkn');if(!bar)return;
-function fields(tr){return tr.querySelectorAll('input[name=days],select[name=unit],input[name=price],input[name=user_price],select[name=mode]')}
+function fields(tr){return tr.querySelectorAll('input[name=days],select[name=unit],input[name=price],input[name=user_price],input[name=pro_usd],select[name=mode]')}
 function changed(tr){var c=false;fields(tr).forEach(function(e){if(e.tagName==='SELECT'){for(var i=0;i<e.options.length;i++){if(e.options[i].selected!==e.options[i].defaultSelected&&e.options[i].selected)c=true}}else if(e.value!==e.defaultValue)c=true});return c}
 function rows(){return Array.prototype.filter.call(document.querySelectorAll('tr.plrow'),changed)}
 function upd(){var r=rows();document.querySelectorAll('tr.plrow').forEach(function(tr){var c=changed(tr);tr.style.background=c?'rgba(245,158,11,.18)':'';tr.dataset.ch=c?'1':''});
@@ -373,7 +373,7 @@ function upd(){var r=rows();document.querySelectorAll('tr.plrow').forEach(functi
 document.querySelectorAll('tr.plrow').forEach(function(tr){fields(tr).forEach(function(e){e.addEventListener('input',upd);e.addEventListener('change',upd)})});
 function val(tr,n){var e=tr.querySelector('[name='+n+']');return e?e.value:''}
 document.getElementById('bulksave').onclick=function(){var r=rows();if(!r.length)return;
- document.getElementById('bulkd').value=JSON.stringify(r.map(function(tr){return{id:tr.dataset.id,days:val(tr,'days'),unit:val(tr,'unit'),price:val(tr,'price'),user_price:val(tr,'user_price'),mode:val(tr,'mode')}}));
+ document.getElementById('bulkd').value=JSON.stringify(r.map(function(tr){return{id:tr.dataset.id,days:val(tr,'days'),unit:val(tr,'unit'),price:val(tr,'price'),user_price:val(tr,'user_price'),pro_usd:val(tr,'pro_usd'),mode:val(tr,'mode')}}));
  bar.style.display='none';var f=document.getElementById('bulkf');if(f.requestSubmit)f.requestSubmit();else f.submit()};
 document.getElementById('bulkundo').onclick=function(){document.querySelectorAll('tr.plrow').forEach(function(tr){fields(tr).forEach(function(e){if(e.tagName==='SELECT'){for(var i=0;i<e.options.length;i++)e.options[i].selected=e.options[i].defaultSelected}else e.value=e.defaultValue})});upd()};
 if(!window.__bulkRow){window.__bulkRow=1;document.addEventListener('click',function(e){var bt=e.target.closest&&e.target.closest('tr.plrow button.g');
