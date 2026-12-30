@@ -6,6 +6,7 @@ from flask import (Flask, request, session, redirect, render_template, flash,
 from werkzeug.middleware.proxy_fix import ProxyFix
 import tgbot
 import idkeep
+import ghbackup
 from jinja2 import DictLoader
 from werkzeug.security import generate_password_hash, check_password_hash
 from werkzeug.utils import secure_filename
@@ -5887,7 +5888,7 @@ def admin_branding():
 
 
 # ---------------------------------------------------------------- admin: backup / restore
-RESTORE_KEEP = ("tg_token", "tg_admin", "adm_linked", "tg_link_required")
+RESTORE_KEEP = ("tg_token", "tg_admin", "adm_linked", "tg_link_required", "gh_repo", "gh_token", "gh_status")
 BACKUP_TABLES = ["products", "plans", "resellers", "custom_prices", "license_keys", "stock", "settings",
                  "topups", "broadcasts", "broadcast_reads", "devices", "sub_markup", "sub_hidden", "sub_log", "id_memory"]      # music has its OWN backup (below)
 
@@ -5904,10 +5905,16 @@ def admin_backup():
         except OSError:
             pass
     last = int(get_setting("auto_backup_last", "0") or 0)
-    return render_template("admin_backup.html", counts=counts, songs=len(songs), msize=round(size / 1048576, 1), page="backup",
+    repo, gtok = gh_cfg()
+    return render_template("admin_backup.html", gh_repo=repo, gh_on=bool(repo and gtok), gh_files=ghbackup.files(repo, gtok),
+                           gh_status=get_setting("gh_status", ""), counts=counts, songs=len(songs), msize=round(size / 1048576, 1), page="backup",
                            ab_on=auto_backup_on(), ab_hours=auto_backup_hours(), ab_status=get_setting("auto_backup_status", ""),
                            ab_last=time.strftime("%d %b %Y, %I:%M %p", time.gmtime(last + TZ_OFFSET)) if last else "",
                            ab_files=sorted(os.listdir(AUTO_BACKUP_DIR))[-AUTO_BACKUP_KEEP:][::-1] if os.path.isdir(AUTO_BACKUP_DIR) else [])
+
+
+def gh_cfg():
+    return (get_setting("gh_repo", "") or "").strip(), (get_setting("gh_token", "") or "").strip()
 
 
 def build_backup():
@@ -5915,6 +5922,8 @@ def build_backup():
     out = dict(app="reseller-panel", version=1, created=int(time.time()), tables={})
     for t in BACKUP_TABLES:
         out["tables"][t] = [dict(r) for r in q("SELECT * FROM %s" % t)]
+    # the GitHub token must never be inside a backup file
+    out["tables"]["settings"] = [r for r in out["tables"]["settings"] if not str(r["k"]).startswith("gh_")]
     try:                                                    # every reseller bot (with its own database) travels inside this ONE file
         out["bots"] = botmake.export_for_backup()
     except Exception:
@@ -5925,13 +5934,13 @@ def build_backup():
 
 # ---- AUTOMATIC backup every 12 hours: saved on the server + sent to the admin's Telegram chat
 AUTO_BACKUP_DIR = os.path.join(DATA_DIR, "auto_backups")
-AUTO_BACKUP_KEEP = 10                                                    # newest files kept on the server
+AUTO_BACKUP_KEEP = 48                                                    # newest files kept on the server
 AUTO_BACKUP_LOCK = threading.Lock()
 
 
 def auto_backup_hours():
     try:
-        return max(1, min(168, int(get_setting("auto_backup_hours", "12"))))
+        return max(1, min(168, int(get_setting("auto_backup_hours", "1"))))
     except ValueError:
         return 12
 
@@ -5956,6 +5965,13 @@ def run_auto_backup():
             except OSError:
                 pass
         set_setting("auto_backup_last", str(int(time.time())))
+        repo, gtok = gh_cfg()
+        if repo and gtok:
+            if q("SELECT COUNT(*) FROM products", one=True)[0]:     # an empty new server is not uploaded
+                _, gmsg = ghbackup.upload(repo, gtok, name, raw)
+            else:
+                gmsg = "Skipped: no products yet"
+            set_setting("gh_status", gmsg)
         tok, adm = tg_token(), tg_admin()
         if not tok or not adm:
             set_setting("auto_backup_status", "Saved on server only - connect the Telegram bot + admin chat to receive it")
@@ -5992,7 +6008,7 @@ def backup_worker():
                     run_auto_backup()
         except Exception:
             pass
-        time.sleep(300)                                    # check every 5 minutes (works even after a Render restart)
+        time.sleep(60)                                     # check every minute (works even after a Render restart)
 
 
 @app.route("/admin/backup/auto", methods=["POST"])
@@ -6009,6 +6025,22 @@ def admin_backup_auto():
         except ValueError:
             pass
         flash("Auto backup settings saved", "ok")
+    return redirect("/admin/backup")
+
+
+@app.route("/admin/backup/github", methods=["POST"])
+@admin_required
+def admin_backup_github():
+    old_repo, old_tok = gh_cfg()
+    repo = (request.form.get("repo") or "").strip().replace("https://github.com/", "").strip("/")
+    repo = repo[:-4] if repo.endswith(".git") else repo
+    tok = (request.form.get("token") or "").strip() or old_tok
+    ok, msg = ghbackup.check(repo, tok)
+    if ok:
+        set_setting("gh_repo", repo)
+        set_setting("gh_token", tok)
+        msg += ". Press 'Backup now' to send the first backup"
+    flash(msg, "ok" if ok else "err")
     return redirect("/admin/backup")
 
 
@@ -6038,11 +6070,16 @@ def admin_backup_file(name):
 def admin_backup_restore():
     f = request.files.get("file")
     try:
-        data = json.loads(f.read().decode("utf-8")) if f and f.filename else None
+        gh_file = request.form.get("gh_file")
+        if gh_file:
+            raw = ghbackup.fetch(*gh_cfg(), gh_file)
+        else:
+            raw = f.read() if f and f.filename else b"null"
+        data = json.loads(raw.decode("utf-8"))
         if not isinstance(data, dict) or data.get("app") != "reseller-panel" or not isinstance(data.get("tables"), dict):
             raise ValueError("This is not a backup file of this panel")
         tables = data["tables"]
-    except (ValueError, UnicodeDecodeError) as e:
+    except (ValueError, UnicodeDecodeError, OSError) as e:
         flash("Restore failed: %s" % (e if isinstance(e, ValueError) and "backup" in str(e) else "invalid file"), "err")
         return redirect("/admin/backup")
     c = sqlite3.connect(DB, timeout=20, isolation_level=None)
@@ -7296,6 +7333,63 @@ _tg = """<a href="/admin/telegram" class="{{'on' if page=='telegram'}}">Telegram
 _patch_tpl("abase.html", _tg, _tg + """<a href="/admin/tools" class="{{'on' if page=='tools'}}">Pro &amp; Channel</a>""")
 adminmenu.organize(TEMPLATES)          # last, so every link added above is included
 
+
+_patch_tpl("admin_backup.html", "<div class=card><h3>Download Backup</h3>", """<div class=card><h3>GitHub Backup</h3>
+<p class=mu>Every auto backup is also saved to your <b>private</b> GitHub repository.{% if gh_status %} Last: <b>{{gh_status}}</b>{% endif %}</p>
+<form method=post action="/admin/backup/github"><input name=repo placeholder="username/repo" value="{{gh_repo}}" required>
+<input type=password name=token placeholder="{{'Token saved (leave empty to keep)' if gh_on else 'GitHub token'}}" autocomplete=off>
+<button class=btn>Save GitHub settings</button></form>
+{% if gh_files %}<form method=post action="/admin/backup/restore" style="margin-top:12px" onsubmit="return confirm('This will REPLACE all current data with the backup. Continue?')">
+<select name=gh_file>{% for n in gh_files %}<option>{{n}}</option>{% endfor %}</select> <button class=r>Restore from GitHub</button></form>{% endif %}</div>
+<div class=card><h3>Download Backup</h3>""")
+
+# ---- first start on an empty server: load the backup shipped in seed/ (runs once, never over existing data)
+def load_seed_backup():
+    src = os.path.join(os.path.dirname(os.path.abspath(__file__)), "seed", "seed_backup.json")
+    mark = os.path.join(DATA_DIR, ".seed_done")
+    if os.path.exists(mark) or not os.path.isfile(src):
+        return
+    c = sqlite3.connect(DB, timeout=20, isolation_level=None)
+    c.row_factory = sqlite3.Row
+    try:
+        if c.execute("SELECT COUNT(*) FROM products").fetchone()[0] or c.execute("SELECT COUNT(*) FROM license_keys").fetchone()[0]:
+            print("[seed] skipped: this server already has data", flush=True)
+            return
+        with open(src, encoding="utf-8") as fh:
+            data = json.load(fh)
+        c.execute("PRAGMA foreign_keys=OFF")
+        c.execute("BEGIN IMMEDIATE")
+        for t in BACKUP_TABLES:
+            cols = [r[1] for r in c.execute("PRAGMA table_info(%s)" % t)]
+            c.execute("DELETE FROM %s" % t)
+            for row in data["tables"].get(t) or []:
+                keys = [k for k in row if k in cols]
+                if keys:
+                    c.execute("INSERT INTO %s(%s) VALUES(%s)" % (t, ",".join(keys), ",".join("?" * len(keys))), [row[k] for k in keys])
+        for k_, v_ in (("auto_backup", "1"), ("auto_backup_hours", "1"), ("auto_backup_last", "0")):
+            c.execute("INSERT OR REPLACE INTO settings(k,v) VALUES(?,?)", (k_, v_))
+        c.execute("COMMIT")
+        with open(mark, "w") as fh:
+            fh.write("ok")
+        _SET_CACHE.clear()
+        load_admin_user()
+        idkeep.ensure(c)
+        idkeep.snapshot(c)
+        try:
+            bot.refresh_map()
+        except Exception:
+            pass
+        botmake.import_from_backup(data.get("bots"))
+        print("[seed] backup loaded", flush=True)
+    except Exception as e:
+        if c.in_transaction:
+            c.execute("ROLLBACK")
+        print("[seed] failed: %s" % e, flush=True)
+    finally:
+        c.close()
+
+
+load_seed_backup()
 
 if __name__ == "__main__":
     app.run(host="0.0.0.0", port=int(os.environ.get("PORT", 5000)))
